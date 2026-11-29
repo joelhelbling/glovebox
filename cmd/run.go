@@ -113,6 +113,7 @@ func runRun(cmd *cobra.Command, args []string) error {
 	banner.Print(ui.BannerInfo{
 		Workspace:       collapsePath(absPath),
 		OS:              osName,
+		Runtime:         rt.Name(),
 		Image:           imageName,
 		Container:       containerName,
 		ContainerStatus: containerStatus,

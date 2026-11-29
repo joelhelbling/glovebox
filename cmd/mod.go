@@ -54,8 +54,9 @@ var modCatCmd = &cobra.Command{
 
 This is useful for inspecting mods or creating custom overrides:
 
-  # View a mod
+  # View a mod (full ID or bare name)
   glovebox mod cat ai/claude-code
+  glovebox mod cat vim
 
   # Copy to local mods and customize
   glovebox mod cat ai/claude-code > .glovebox/mods/ai/claude-code.yaml
@@ -63,6 +64,12 @@ This is useful for inspecting mods or creating custom overrides:
 The command respects the mod load order (local > global > embedded),
 so it shows the version that would actually be used.`,
 	Args: cobra.ExactArgs(1),
+	ValidArgsFunction: func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
+		if len(args) > 0 {
+			return nil, cobra.ShellCompDirectiveNoFileComp
+		}
+		return completeAvailableMods(cmd, args, toComplete)
+	},
 	RunE: runModCat,
 }
 
@@ -198,7 +205,19 @@ func runModCat(cmd *cobra.Command, args []string) error {
 
 	data, _, err := mod.LoadRaw(id)
 	if err != nil {
-		return err
+		cwd, cwdErr := os.Getwd()
+		var effectiveOS string
+		if cwdErr == nil {
+			effectiveOS = getEffectiveOS(cwd)
+		}
+		resolvedID, _, resolveErr := resolveModID(id, effectiveOS)
+		if resolveErr != nil {
+			return resolveErr
+		}
+		data, _, err = mod.LoadRaw(resolvedID)
+		if err != nil {
+			return err
+		}
 	}
 
 	// Write raw YAML to stdout (no trailing newline if content already has one)

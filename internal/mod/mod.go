@@ -26,6 +26,7 @@ type Mod struct {
 	RunAsUser      string            `yaml:"run_as_user,omitempty"`
 	Env            map[string]string `yaml:"env,omitempty"`
 	UserShell      string            `yaml:"user_shell,omitempty"`
+	SuggestedEnv   []string          `yaml:"suggested_env,omitempty"`
 }
 
 // EffectiveProvides returns what this mod provides: explicit provides plus the mod's own name

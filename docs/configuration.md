@@ -76,20 +76,33 @@ passthrough_env:
 
 ### Visibility
 
-When entering a container, Glovebox shows which variables are being passed:
+When entering a container, Glovebox shows the active runtime and which variables are being passed:
 
 ```
   ┃ glovebox
   ┃
   ┃ Workspace   ~/projects/my-app
+  ┃ OS          ubuntu
+  ┃ Runtime     Apple Containers
   ┃ Image       glovebox:my-app-abc1234
   ┃ Container   glovebox-my-app-abc1234 (new)
   ┃ Env         ANTHROPIC_API_KEY, GITHUB_TOKEN
 ```
 
+`glovebox status` also lists configured `passthrough_env` variables along with whether each is currently set on your host.
+
 ### Security Note
 
 Passthrough variables are visible inside the container. Anyone (or any code) with access to the container can read them. This is intentional—they're needed for tools to work—but be aware of what you're exposing.
+
+## Runtime Selection (`GLOVEBOX_RUNTIME`)
+
+By default, Glovebox auto-detects the container runtime (preferring Apple Containers on macOS and falling back to Docker). You can override this with:
+
+- The `--runtime <name>` flag (e.g., `--runtime docker` or `--runtime apple`)
+- The `GLOVEBOX_RUNTIME` environment variable (e.g., `export GLOVEBOX_RUNTIME=docker`)
+
+The `--runtime` flag takes precedence over `GLOVEBOX_RUNTIME`.
 
 ## File Locations
 

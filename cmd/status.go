@@ -179,11 +179,21 @@ func buildContainerSection(cwd string, rtErr error) ui.StatusSection {
 	section := ui.StatusSection{Title: "Container"}
 
 	// Workspace
-	absPath, _ := os.Getwd()
+	absPath, err := filepath.Abs(cwd)
+	if err != nil {
+		absPath = cwd
+	}
 	dirName := filepath.Base(absPath)
 	section.Items = append(section.Items,
 		ui.StatusItem{Label: "Workspace", Value: fmt.Sprintf("%s → /%s", collapsePath(absPath), dirName)},
 	)
+
+	// Runtime
+	if rt != nil {
+		section.Items = append(section.Items,
+			ui.StatusItem{Label: "Runtime", Value: rt.Name()},
+		)
+	}
 
 	// Container name and status
 	containerName := docker.ContainerName(cwd)
@@ -224,6 +234,24 @@ func buildContainerSection(cwd string, rtErr error) ui.StatusSection {
 		section.Items = append(section.Items,
 			ui.StatusItem{Label: "Status", Value: "Will be created on first run", Status: ui.StatusInfo},
 		)
+	}
+
+	// Passthrough environment variables
+	if envVars, err := profile.EffectivePassthroughEnv(cwd); err == nil && len(envVars) > 0 {
+		section.Items = append(section.Items,
+			ui.StatusItem{Label: "Passthrough", Value: fmt.Sprintf("%d configured", len(envVars))},
+		)
+		for _, envName := range envVars {
+			if os.Getenv(envName) != "" {
+				section.Items = append(section.Items,
+					ui.StatusItem{Value: envName + " (set)", IsList: true, Indent: 1, Status: ui.StatusOK},
+				)
+			} else {
+				section.Items = append(section.Items,
+					ui.StatusItem{Value: envName + " (not set on host)", IsList: true, Indent: 1, Status: ui.StatusWarning},
+				)
+			}
+		}
 	}
 
 	return section

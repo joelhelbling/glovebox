@@ -5,6 +5,8 @@ requires:
   - alpine
 provides:
   - claude-code
+suggested_env:
+  - ANTHROPIC_API_KEY
 
 run_as_root: |
   apk add --no-cache bash libstdc++ libgcc

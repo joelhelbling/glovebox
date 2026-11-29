@@ -689,3 +689,33 @@ func TestDockerfileFrom(t *testing.T) {
 		}
 	})
 }
+
+func TestAIModsSuggestedEnv(t *testing.T) {
+	tests := []struct {
+		modID string
+		want  []string
+	}{
+		{"ai/claude-code", []string{"ANTHROPIC_API_KEY"}},
+		{"ai/claude-code-alpine", []string{"ANTHROPIC_API_KEY"}},
+		{"ai/gemini-cli", []string{"GEMINI_API_KEY"}},
+		{"ai/gemini-cli-alpine", []string{"GEMINI_API_KEY"}},
+		{"ai/opencode", []string{"ANTHROPIC_API_KEY", "OPENAI_API_KEY"}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.modID, func(t *testing.T) {
+			m, err := Load(tt.modID)
+			if err != nil {
+				t.Fatalf("Load(%q) error = %v", tt.modID, err)
+			}
+			if len(m.SuggestedEnv) != len(tt.want) {
+				t.Fatalf("Load(%q).SuggestedEnv = %v, want %v", tt.modID, m.SuggestedEnv, tt.want)
+			}
+			for i, v := range tt.want {
+				if m.SuggestedEnv[i] != v {
+					t.Errorf("Load(%q).SuggestedEnv[%d] = %q, want %q", tt.modID, i, m.SuggestedEnv[i], v)
+				}
+			}
+		})
+	}
+}
