@@ -73,6 +73,26 @@ func TestAppleRuntime_buildRunArgs(t *testing.T) {
 	})
 }
 
+func TestAppleRuntime_buildAttachArgs(t *testing.T) {
+	rt := NewApple(Stdio{})
+
+	t.Run("custom shell", func(t *testing.T) {
+		args := rt.buildAttachArgs("my-container", "/usr/bin/fish")
+		want := []string{"exec", "-it", "my-container", "/usr/bin/fish"}
+		if strings.Join(args, " ") != strings.Join(want, " ") {
+			t.Errorf("expected %v, got %v", want, args)
+		}
+	})
+
+	t.Run("empty shell defaults to /bin/sh", func(t *testing.T) {
+		args := rt.buildAttachArgs("my-container", "")
+		want := []string{"exec", "-it", "my-container", "/bin/sh"}
+		if strings.Join(args, " ") != strings.Join(want, " ") {
+			t.Errorf("expected %v, got %v", want, args)
+		}
+	})
+}
+
 func TestAppleRuntime_Capabilities(t *testing.T) {
 	rt := NewApple(Stdio{})
 	caps := rt.Capabilities()

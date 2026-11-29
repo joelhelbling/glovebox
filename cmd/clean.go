@@ -49,6 +49,10 @@ func init() {
 }
 
 func runClean(cmd *cobra.Command, args []string) error {
+	if err := ensureRuntime(); err != nil {
+		return err
+	}
+
 	yellow := color.New(color.FgYellow)
 	green := color.New(color.FgGreen)
 	red := color.New(color.FgRed)

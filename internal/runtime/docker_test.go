@@ -77,6 +77,26 @@ func TestDockerRuntime_buildRunArgs(t *testing.T) {
 	})
 }
 
+func TestDockerRuntime_buildAttachArgs(t *testing.T) {
+	rt := NewDocker(Stdio{})
+
+	t.Run("custom shell", func(t *testing.T) {
+		args := rt.buildAttachArgs("my-container", "/usr/bin/zsh")
+		want := []string{"exec", "-it", "my-container", "/usr/bin/zsh"}
+		if strings.Join(args, " ") != strings.Join(want, " ") {
+			t.Errorf("expected %v, got %v", want, args)
+		}
+	})
+
+	t.Run("empty shell defaults to /bin/sh", func(t *testing.T) {
+		args := rt.buildAttachArgs("my-container", "")
+		want := []string{"exec", "-it", "my-container", "/bin/sh"}
+		if strings.Join(args, " ") != strings.Join(want, " ") {
+			t.Errorf("expected %v, got %v", want, args)
+		}
+	})
+}
+
 func TestDockerRuntime_Capabilities(t *testing.T) {
 	rt := NewDocker(Stdio{})
 	caps := rt.Capabilities()

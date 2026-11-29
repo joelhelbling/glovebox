@@ -55,6 +55,8 @@ See 'glovebox mod --help' for more details.`,
 
 func init() {
 	initCmd.Flags().BoolVarP(&initBase, "base", "b", false, "Create base profile instead of project-local")
+	initCmd.Flags().BoolVar(&initBase, "global", false, "Alias for --base")
+	_ = initCmd.Flags().MarkHidden("global")
 	rootCmd.AddCommand(initCmd)
 }
 
@@ -134,13 +136,13 @@ func offerPostInitOptions(reader *bufio.Reader, profilePath string, isBase bool)
 	fmt.Println("  2) Edit the profile in $EDITOR")
 	fmt.Println("  3) Create a custom mod")
 	fmt.Println("  4) Done (show next steps)")
-	fmt.Print("\nSelect option [4]: ")
+	fmt.Print("\nSelect option [1]: ")
 
 	input, _ := reader.ReadString('\n')
 	input = strings.TrimSpace(input)
 
 	switch input {
-	case "1":
+	case "1", "":
 		// Build the image
 		fmt.Println()
 		if isBase {
@@ -162,6 +164,9 @@ func offerPostInitOptions(reader *bufio.Reader, profilePath string, isBase bool)
 		if modName != "" {
 			createCustomMod(modName, isBase)
 		}
+	case "4":
+		// Show next steps
+		showNextSteps(isBase)
 	default:
 		// Show next steps
 		showNextSteps(isBase)
@@ -373,18 +378,12 @@ func getBaseOS() (string, error) {
 		return "", fmt.Errorf("no global profile found")
 	}
 
-	// Find the OS mod in the profile
-	for _, modID := range globalProfile.Mods {
-		m, err := mod.Load(modID)
-		if err != nil {
-			continue
-		}
-		if m.Category == "os" {
-			return m.Name, nil
-		}
+	osName := getProfileOS(globalProfile)
+	if osName == "" {
+		return "", fmt.Errorf("no OS mod found in global profile")
 	}
 
-	return "", fmt.Errorf("no OS mod found in global profile")
+	return osName, nil
 }
 
 // selectOS prompts the user to select an operating system
@@ -457,13 +456,17 @@ func isOSName(name string) bool {
 }
 
 // simplifyModName returns a display-friendly name for a mod.
-// For OS-specific mods like "shells/zsh-ubuntu", it shows "zsh-ubuntu".
+// For OS-specific mods like "shells/zsh-ubuntu", it strips the category and OS suffix to show "zsh".
 // For generic mods like "tools/homebrew", it shows "homebrew".
 func simplifyModName(modID string, selectedOS string) string {
 	// Extract just the mod name from category/name
+	name := modID
 	parts := strings.Split(modID, "/")
 	if len(parts) > 1 {
-		return parts[1]
+		name = parts[1]
 	}
-	return modID
+	if selectedOS != "" {
+		name = strings.TrimSuffix(name, "-"+selectedOS)
+	}
+	return name
 }

@@ -122,8 +122,17 @@ func (d *DockerRuntime) StartInteractive(name string) error {
 	return d.normalizeExitError(cmd.Run())
 }
 
-func (d *DockerRuntime) Attach(name string) error {
-	cmd := exec.Command("docker", "attach", name)
+// buildAttachArgs constructs the argument list for `docker exec` when attaching to a running container.
+func (d *DockerRuntime) buildAttachArgs(name, shell string) []string {
+	if shell == "" {
+		shell = "/bin/sh"
+	}
+	return []string{"exec", "-it", name, shell}
+}
+
+func (d *DockerRuntime) Attach(name, shell string) error {
+	args := d.buildAttachArgs(name, shell)
+	cmd := exec.Command("docker", args...)
 	cmd.Stdin = d.io.Stdin
 	cmd.Stdout = d.io.Stdout
 	cmd.Stderr = d.io.Stderr
