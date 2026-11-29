@@ -115,6 +115,9 @@ func runAdd(cmd *cobra.Command, args []string) error {
 
 	for _, entry := range added {
 		colorGreen.Printf("✓ Added '%s' to profile\n", entry.id)
+		if baseID := stripOSSuffix(entry.id); baseID != entry.id && p.HasMod(baseID) {
+			colorYellow.Printf("⚠ Profile already contains generic '%s' alongside '%s' (consider 'glovebox remove %s').\n", baseID, entry.id, baseID)
+		}
 	}
 
 	// Print non-blocking hints for suggested_env variables not already configured

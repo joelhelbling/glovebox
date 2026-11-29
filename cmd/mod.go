@@ -204,26 +204,24 @@ category: %s
 	return nil
 }
 
-func resolveModCatID(id string) (string, error) {
+func runModCat(cmd *cobra.Command, args []string) error {
+	id := args[0]
+
+	if strings.Contains(id, "/") {
+		if data, _, err := mod.LoadRaw(id); err == nil {
+			_, err = os.Stdout.Write(data)
+			return err
+		}
+	}
+
 	cwd, cwdErr := os.Getwd()
 	var effectiveOS string
 	if cwdErr == nil {
 		effectiveOS = getEffectiveOS(cwd)
 	}
 	resolvedID, _, resolveErr := resolveModID(id, effectiveOS)
-	if resolveErr == nil {
-		return resolvedID, nil
-	}
-	if _, _, rawErr := mod.LoadRaw(id); rawErr == nil {
-		return id, nil
-	}
-	return "", resolveErr
-}
-
-func runModCat(cmd *cobra.Command, args []string) error {
-	resolvedID, err := resolveModCatID(args[0])
-	if err != nil {
-		return err
+	if resolveErr != nil {
+		return resolveErr
 	}
 
 	data, _, err := mod.LoadRaw(resolvedID)

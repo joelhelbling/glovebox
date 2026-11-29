@@ -1,11 +1,13 @@
 package cmd
 
 import (
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/fatih/color"
 	"github.com/joelhelbling/glovebox/internal/profile"
 	"github.com/spf13/cobra"
 )
@@ -196,6 +198,33 @@ func TestCompleteAvailableMods(t *testing.T) {
 	}
 }
 
+func captureStdout(t *testing.T, fn func() error) (string, error) {
+	t.Helper()
+	origStdout := os.Stdout
+	origColorOutput := color.Output
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe() error: %v", err)
+	}
+	os.Stdout = w
+	color.Output = w
+	defer func() {
+		os.Stdout = origStdout
+		color.Output = origColorOutput
+	}()
+
+	fnErr := fn()
+	_ = w.Close()
+	os.Stdout = origStdout
+	color.Output = origColorOutput
+
+	outBytes, readErr := io.ReadAll(r)
+	if readErr != nil {
+		t.Fatalf("io.ReadAll() error: %v", readErr)
+	}
+	return string(outBytes), fnErr
+}
+
 func TestAlpineOSVariantPreference(t *testing.T) {
 	origAddBase := addBase
 	t.Cleanup(func() { addBase = origAddBase })
@@ -206,7 +235,7 @@ func TestAlpineOSVariantPreference(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = os.Chdir(origWd) })
 
-	t.Run("alpine prefers ai/claude-code-alpine for bare, prefixed, and mod cat", func(t *testing.T) {
+	t.Run("alpine prefers ai/claude-code-alpine for bare add/cat and keeps explicit ai/claude-code for mod cat", func(t *testing.T) {
 		tmpHome := t.TempDir()
 		t.Setenv("HOME", tmpHome)
 		workDir := t.TempDir()
@@ -221,7 +250,7 @@ func TestAlpineOSVariantPreference(t *testing.T) {
 			t.Fatalf("SaveTo(global) error: %v", err)
 		}
 
-		// Bare add
+		// Bare add resolves to alpine variant
 		addBase = true
 		if err := runAdd(addCmd, []string{"claude-code"}); err != nil {
 			t.Fatalf("runAdd(claude-code) error = %v", err)
@@ -231,7 +260,7 @@ func TestAlpineOSVariantPreference(t *testing.T) {
 			t.Errorf("expected ai/claude-code-alpine in profile, got %v", reloaded.Mods)
 		}
 
-		// Prefixed resolveModID
+		// Prefixed resolveModID prefers alpine variant
 		id, _, err := resolveModID("ai/claude-code", "alpine")
 		if err != nil {
 			t.Fatalf("resolveModID(ai/claude-code, alpine) error = %v", err)
@@ -240,13 +269,37 @@ func TestAlpineOSVariantPreference(t *testing.T) {
 			t.Errorf("resolveModID(ai/claude-code, alpine) = %q, want %q", id, "ai/claude-code-alpine")
 		}
 
-		// mod cat resolution
-		catID, err := resolveModCatID("claude-code")
+		// Bare mod cat resolves to alpine variant
+		bareCatOut, err := captureStdout(t, func() error {
+			return runModCat(modCatCmd, []string{"claude-code"})
+		})
 		if err != nil {
-			t.Fatalf("resolveModCatID(claude-code) error = %v", err)
+			t.Fatalf("runModCat(claude-code) error = %v", err)
 		}
-		if catID != "ai/claude-code-alpine" {
-			t.Errorf("resolveModCatID(claude-code) = %q, want %q", catID, "ai/claude-code-alpine")
+		if !strings.Contains(bareCatOut, "name: claude-code-alpine") {
+			t.Errorf("expected bare mod cat to output claude-code-alpine, got:\n%s", bareCatOut)
+		}
+
+		// Explicit full ID mod cat returns the exact generic ai/claude-code.yaml
+		explicitCatOut, err := captureStdout(t, func() error {
+			return runModCat(modCatCmd, []string{"ai/claude-code"})
+		})
+		if err != nil {
+			t.Fatalf("runModCat(ai/claude-code) error = %v", err)
+		}
+		if !strings.Contains(explicitCatOut, "name: claude-code\n") {
+			t.Errorf("expected explicit mod cat ai/claude-code to output generic claude-code, got:\n%s", explicitCatOut)
+		}
+
+		// Prefixed mod ID without generic file (editors/vim) resolves to alpine variant
+		vimCatOut, err := captureStdout(t, func() error {
+			return runModCat(modCatCmd, []string{"editors/vim"})
+		})
+		if err != nil {
+			t.Fatalf("runModCat(editors/vim) error = %v", err)
+		}
+		if !strings.Contains(vimCatOut, "name: vim-alpine") {
+			t.Errorf("expected mod cat editors/vim to output vim-alpine, got:\n%s", vimCatOut)
 		}
 	})
 
@@ -274,20 +327,52 @@ func TestAlpineOSVariantPreference(t *testing.T) {
 			t.Errorf("expected ai/claude-code in profile, got %v", reloaded.Mods)
 		}
 
-		catID, err := resolveModCatID("claude-code")
+		catOut, err := captureStdout(t, func() error {
+			return runModCat(modCatCmd, []string{"claude-code"})
+		})
 		if err != nil {
-			t.Fatalf("resolveModCatID(claude-code) error = %v", err)
+			t.Fatalf("runModCat(claude-code) error = %v", err)
 		}
-		if catID != "ai/claude-code" {
-			t.Errorf("resolveModCatID(claude-code) = %q, want %q", catID, "ai/claude-code")
+		if !strings.Contains(catOut, "name: claude-code\n") {
+			t.Errorf("expected bare mod cat on ubuntu to output generic claude-code, got:\n%s", catOut)
 		}
 
-		explicitID, err := resolveModCatID("ai/claude-code-alpine")
+		explicitOut, err := captureStdout(t, func() error {
+			return runModCat(modCatCmd, []string{"ai/claude-code-alpine"})
+		})
 		if err != nil {
-			t.Fatalf("resolveModCatID(ai/claude-code-alpine) error = %v", err)
+			t.Fatalf("runModCat(ai/claude-code-alpine) error = %v", err)
 		}
-		if explicitID != "ai/claude-code-alpine" {
-			t.Errorf("resolveModCatID(ai/claude-code-alpine) = %q, want %q", explicitID, "ai/claude-code-alpine")
+		if !strings.Contains(explicitOut, "name: claude-code-alpine") {
+			t.Errorf("expected explicit mod cat ai/claude-code-alpine to output alpine variant, got:\n%s", explicitOut)
+		}
+	})
+
+	t.Run("warns when adding OS variant alongside existing generic mod", func(t *testing.T) {
+		tmpHome := t.TempDir()
+		t.Setenv("HOME", tmpHome)
+		workDir := t.TempDir()
+		if err := os.Chdir(workDir); err != nil {
+			t.Fatalf("Chdir() error: %v", err)
+		}
+
+		gp := profile.NewProfile()
+		gp.Mods = []string{"os/alpine", "ai/claude-code"}
+		globalPath, _ := profile.GlobalPath()
+		if err := gp.SaveTo(globalPath); err != nil {
+			t.Fatalf("SaveTo(global) error: %v", err)
+		}
+
+		addBase = true
+		out, err := captureStdout(t, func() error {
+			return runAdd(addCmd, []string{"claude-code"})
+		})
+		if err != nil {
+			t.Fatalf("runAdd(claude-code) error = %v", err)
+		}
+		wantWarn := "Profile already contains generic 'ai/claude-code' alongside 'ai/claude-code-alpine' (consider 'glovebox remove ai/claude-code')."
+		if !strings.Contains(out, wantWarn) {
+			t.Errorf("expected warning %q, got:\n%s", wantWarn, out)
 		}
 	})
 }
