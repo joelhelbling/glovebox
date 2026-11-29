@@ -14,6 +14,7 @@ type BannerInfo struct {
 	Container       string
 	ContainerStatus string // "new", "existing", "running"
 	OS              string // base OS name (ubuntu, fedora, alpine)
+	Runtime         string // active container runtime name (e.g., "Apple Containers", "Docker")
 	PassthroughEnv  []string
 }
 
@@ -77,6 +78,9 @@ func (b *Banner) Render(info BannerInfo) string {
 	line(labelValue("Workspace", info.Workspace))
 	if info.OS != "" {
 		line(labelValue("OS", info.OS))
+	}
+	if info.Runtime != "" {
+		line(labelValue("Runtime", info.Runtime))
 	}
 	line(labelValue("Image", info.Image))
 

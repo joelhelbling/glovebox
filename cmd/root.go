@@ -3,6 +3,7 @@ package cmd
 import (
 	"fmt"
 	"os"
+	"strings"
 
 	"github.com/joelhelbling/glovebox/internal/runtime"
 	"github.com/spf13/cobra"
@@ -27,13 +28,22 @@ Supports multiple container runtimes. Use --runtime to override auto-detection.`
 	Version: Version,
 }
 
+// effectiveRuntimeOverride returns the explicit --runtime flag value if set,
+// otherwise falls back to the GLOVEBOX_RUNTIME environment variable.
+func effectiveRuntimeOverride() string {
+	if runtimeOverride != "" {
+		return runtimeOverride
+	}
+	return strings.TrimSpace(os.Getenv("GLOVEBOX_RUNTIME"))
+}
+
 // ensureRuntime lazily detects and initializes the container runtime.
 func ensureRuntime() error {
 	if rt != nil {
 		return nil
 	}
 
-	result, err := runtime.Detect(runtimeOverride, runtime.Stdio{
+	result, err := runtime.Detect(effectiveRuntimeOverride(), runtime.Stdio{
 		Stdin:  os.Stdin,
 		Stdout: os.Stdout,
 		Stderr: os.Stderr,
@@ -50,7 +60,7 @@ func ensureRuntime() error {
 }
 
 func init() {
-	rootCmd.PersistentFlags().StringVar(&runtimeOverride, "runtime", "", "Container runtime to use (e.g., docker)")
+	rootCmd.PersistentFlags().StringVar(&runtimeOverride, "runtime", "", "Container runtime to use (apple, docker; or set GLOVEBOX_RUNTIME)")
 }
 
 func Execute() {

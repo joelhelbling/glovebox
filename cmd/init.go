@@ -77,10 +77,10 @@ func runInit(cmd *cobra.Command, args []string) error {
 		profilePath = profile.ProjectPath(cwd)
 	}
 
+	reader := bufio.NewReader(os.Stdin)
+
 	// Check if profile already exists
 	if existingProfile, err := profile.Load(profilePath); err == nil && existingProfile != nil {
-		reader := bufio.NewReader(os.Stdin)
-
 		if existingProfile.WasManuallyEdited() {
 			// Profile was manually edited - stronger warning
 			colorYellow.Println("⚠ Warning: This profile has been manually edited!")
@@ -101,7 +101,7 @@ func runInit(cmd *cobra.Command, args []string) error {
 	}
 
 	// Interactive mod selection
-	selectedMods, err := interactiveModSelection(initBase)
+	selectedMods, err := interactiveModSelection(reader, initBase)
 	if err != nil {
 		return fmt.Errorf("selecting mods: %w", err)
 	}
@@ -114,6 +114,14 @@ func runInit(cmd *cobra.Command, args []string) error {
 	// Create and save profile
 	p := profile.NewProfile()
 	p.Mods = selectedMods
+
+	// Offer to configure suggested_env passthrough variables (default No)
+	if suggestedVars := collectSuggestedEnv(selectedMods, initBase); len(suggestedVars) > 0 {
+		if passthrough := promptSuggestedEnv(reader, suggestedVars); len(passthrough) > 0 {
+			p.PassthroughEnv = passthrough
+		}
+	}
+
 	p.UpdateContentHash() // Store hash to detect future manual edits
 
 	if err := p.SaveTo(profilePath); err != nil {
@@ -123,9 +131,56 @@ func runInit(cmd *cobra.Command, args []string) error {
 	colorGreen.Printf("✓ Profile created at %s\n", profilePath)
 
 	// Offer post-init options
-	reader := bufio.NewReader(os.Stdin)
 	offerPostInitOptions(reader, profilePath, initBase)
 
+	return nil
+}
+
+// collectSuggestedEnv gathers deduplicated suggested_env variables from selectedMods.
+// For project profiles (!isBase), variables already configured in the global profile are excluded.
+func collectSuggestedEnv(selectedMods []string, isBase bool) []string {
+	existing := make(map[string]bool)
+	if !isBase {
+		if globalProfile, err := profile.LoadGlobal(); err == nil && globalProfile != nil {
+			for _, envVar := range globalProfile.PassthroughEnv {
+				existing[envVar] = true
+			}
+		}
+	}
+
+	seen := make(map[string]bool)
+	var suggested []string
+	for _, modID := range selectedMods {
+		m, err := mod.Load(modID)
+		if err != nil {
+			continue
+		}
+		for _, envVar := range m.SuggestedEnv {
+			if existing[envVar] || seen[envVar] {
+				continue
+			}
+			seen[envVar] = true
+			suggested = append(suggested, envVar)
+		}
+	}
+	return suggested
+}
+
+// promptSuggestedEnv asks the user whether to add suggested environment variables
+// to passthrough_env. Defaults to No to preserve sandbox isolation.
+func promptSuggestedEnv(reader *bufio.Reader, suggestedVars []string) []string {
+	if len(suggestedVars) == 0 {
+		return nil
+	}
+	fmt.Printf("\nPass through suggested environment variables (%s) from host? [y/N]: ", strings.Join(suggestedVars, ", "))
+	response, err := reader.ReadString('\n')
+	response = strings.TrimSpace(strings.ToLower(response))
+	if err != nil && response == "" {
+		return nil
+	}
+	if response == "y" || response == "yes" {
+		return suggestedVars
+	}
 	return nil
 }
 
@@ -250,9 +305,7 @@ func showNextSteps(isBase bool) {
 	fmt.Println("  $EDITOR <profile-path>       # Edit profile directly")
 }
 
-func interactiveModSelection(isBase bool) ([]string, error) {
-	reader := bufio.NewReader(os.Stdin)
-
+func interactiveModSelection(reader *bufio.Reader, isBase bool) ([]string, error) {
 	var selectedOS string
 	var selected []string
 

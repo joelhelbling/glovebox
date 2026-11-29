@@ -12,8 +12,8 @@ Glovebox provides a `gb` shorthand alias for all commands. Both `glovebox <comma
 | `glovebox build` | Build project image |
 | `glovebox run` | Start sandboxed session |
 | `glovebox status` | Show current state |
-| `glovebox add <mod>` | Add a mod to profile |
-| `glovebox remove <mod>` | Remove a mod from profile |
+| `glovebox add <mod>...` | Add one or more mods to profile |
+| `glovebox remove <mod>...` | Remove one or more mods from profile |
 | `glovebox commit` | Persist container changes to image |
 | `glovebox reset` | Discard container changes |
 | `glovebox diff` | Show changes in container filesystem |
@@ -81,28 +81,43 @@ glovebox clone rails/rails
 glovebox clone https://gitlab.com/user/repo.git
 ```
 
-## Profile Management
+## Global Flags
 
-### `glovebox add <mod>`
+### `--runtime <name>`
 
-Adds a mod to your profile. If a project profile exists (`.glovebox/profile.yaml`), adds to that; otherwise adds to the global profile.
-
-For OS-specific mods, you can use the base name and Glovebox will resolve it automatically:
+Override automatic container runtime detection (e.g., `apple` or `docker`). You can also set the `GLOVEBOX_RUNTIME` environment variable; `--runtime` takes precedence over `GLOVEBOX_RUNTIME`.
 
 ```bash
-glovebox add editors/vim       # Resolves to editors/vim-ubuntu on Ubuntu
-glovebox add ai/claude-code    # OS-agnostic, adds as-is
+glovebox --runtime docker run
+GLOVEBOX_RUNTIME=docker glovebox status
 ```
 
-### `glovebox remove <mod>`
+## Profile Management
 
-Removes a mod from your profile. Alias: `glovebox rm`
+### `glovebox add <mod>...`
 
-Like `add`, you can use base names for OS-specific mods:
+Adds one or more mods to your profile. If a project profile exists (`.glovebox/profile.yaml`), adds to that; otherwise adds to the global profile. Use `--base` (`-b`) to always target the global base profile (`~/.glovebox/profile.yaml`).
+
+You can pass full mod IDs, OS-agnostic base names, or bare mod names without the category prefix (when unambiguous):
 
 ```bash
-glovebox remove editors/vim    # Removes editors/vim-ubuntu if installed
-glovebox rm shells/zsh         # Removes shells/zsh-ubuntu if installed
+glovebox add editors/vim         # Resolves to editors/vim-ubuntu on Ubuntu
+glovebox add vim claude-code     # Bare names + multiple mods in one command
+glovebox add --base zsh neovim   # Add directly to your global base profile
+```
+
+All arguments are validated before saving—if any mod is unknown, ambiguous, or incompatible with your profile's OS, no changes are written. If an added mod declares `suggested_env` variables (such as `ANTHROPIC_API_KEY` for `ai/claude-code`) that are not yet in `passthrough_env`, Glovebox prints a non-blocking hint.
+
+### `glovebox remove <mod>...`
+
+Removes one or more mods from your profile. Alias: `glovebox rm`
+
+Like `add`, supports multiple mods, bare mod names, OS-specific resolution, and `--base` (`-b`) to target the global base profile:
+
+```bash
+glovebox remove editors/vim      # Removes editors/vim-ubuntu if installed
+glovebox rm vim claude-code      # Remove multiple mods by bare name
+glovebox rm --base zsh           # Remove from your global base profile
 ```
 
 ## Status and Information
@@ -175,9 +190,10 @@ Mods marked with `(for Alpine, Fedora, Ubuntu)` have OS-specific variants. When 
 
 ### `glovebox mod cat <id>`
 
-Outputs a mod's raw YAML to stdout. Useful for understanding what a mod does or as a starting point for custom mods.
+Outputs a mod's raw YAML to stdout. Supports full mod IDs, OS-agnostic base names, and unambiguous bare names (e.g., `vim`, `claude-code`). Useful for understanding what a mod does or as a starting point for custom mods.
 
 ```bash
+glovebox mod cat vim
 glovebox mod cat editors/neovim > ~/.glovebox/mods/editors/neovim.yaml
 ```
 

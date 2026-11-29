@@ -5,6 +5,9 @@ requires:
   - base
 provides:
   - opencode
+suggested_env:
+  - ANTHROPIC_API_KEY
+  - OPENAI_API_KEY
 
 run_as_user: |
   touch ~/.bashrc ~/.zshrc

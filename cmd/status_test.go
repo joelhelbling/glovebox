@@ -89,3 +89,121 @@ func TestRunStatusInvalidRuntimeOverrideFailsFast(t *testing.T) {
 		t.Errorf("expected errors.Is(err, runtime.ErrUnknownRuntime), got: %v", err)
 	}
 }
+
+func TestEffectiveRuntimeOverrideEnv(t *testing.T) {
+	origOverride := runtimeOverride
+	t.Cleanup(func() { runtimeOverride = origOverride })
+
+	t.Run("flag takes precedence over GLOVEBOX_RUNTIME", func(t *testing.T) {
+		t.Setenv("GLOVEBOX_RUNTIME", "docker")
+		runtimeOverride = "apple"
+		if got := effectiveRuntimeOverride(); got != "apple" {
+			t.Errorf("effectiveRuntimeOverride() = %q, want %q", got, "apple")
+		}
+	})
+
+	t.Run("falls back to GLOVEBOX_RUNTIME when flag empty", func(t *testing.T) {
+		t.Setenv("GLOVEBOX_RUNTIME", "  docker  ")
+		runtimeOverride = ""
+		if got := effectiveRuntimeOverride(); got != "docker" {
+			t.Errorf("effectiveRuntimeOverride() = %q, want %q", got, "docker")
+		}
+	})
+}
+
+func TestRunStatusInvalidEnvRuntimeFailsFast(t *testing.T) {
+	origRT := rt
+	origOverride := runtimeOverride
+	rt = nil
+	runtimeOverride = ""
+	t.Setenv("GLOVEBOX_RUNTIME", "bogus-env-rt")
+	t.Cleanup(func() {
+		rt = origRT
+		runtimeOverride = origOverride
+	})
+
+	err := runStatus(nil, nil)
+	if err == nil {
+		t.Fatal("expected error for unknown GLOVEBOX_RUNTIME")
+	}
+	if !errors.Is(err, runtime.ErrUnknownRuntime) {
+		t.Errorf("expected errors.Is(err, runtime.ErrUnknownRuntime), got: %v", err)
+	}
+}
+
+// stubRuntime is a minimal runtime.Runtime for testing status rendering.
+type stubRuntime struct {
+	name string
+}
+
+func (s *stubRuntime) Name() string                                                 { return s.name }
+func (s *stubRuntime) ImageExists(string) bool                                      { return true }
+func (s *stubRuntime) GetImageDigest(string) (string, error)                        { return "sha256:abc", nil }
+func (s *stubRuntime) BuildImage(string, string, string) error                      { return nil }
+func (s *stubRuntime) RemoveImage(string) error                                     { return nil }
+func (s *stubRuntime) ListImages(string) ([]string, error)                          { return nil, nil }
+func (s *stubRuntime) ContainerExists(string) bool                                  { return false }
+func (s *stubRuntime) ContainerRunning(string) bool                                 { return false }
+func (s *stubRuntime) RunInteractive(runtime.RunConfig) error                       { return nil }
+func (s *stubRuntime) StartInteractive(string) error                                { return nil }
+func (s *stubRuntime) Attach(string, string, string) error                          { return nil }
+func (s *stubRuntime) RemoveContainer(string) error                                 { return nil }
+func (s *stubRuntime) ForceRemoveContainer(string) error                            { return nil }
+func (s *stubRuntime) ListContainers(string, bool) ([]runtime.ContainerInfo, error) { return nil, nil }
+func (s *stubRuntime) Diff(string) ([]runtime.FileDiff, error)                      { return nil, nil }
+func (s *stubRuntime) Commit(string, string) error                                  { return nil }
+func (s *stubRuntime) Capabilities() runtime.Capabilities                           { return runtime.Capabilities{} }
+
+func TestStatusContainerSectionRuntimeAndPassthroughEnv(t *testing.T) {
+	origRT := rt
+	rt = &stubRuntime{name: "Apple Containers"}
+	t.Cleanup(func() { rt = origRT })
+
+	tmpHome := t.TempDir()
+	t.Setenv("HOME", tmpHome)
+	t.Setenv("TEST_SET_VAR", "secret")
+	t.Setenv("TEST_UNSET_VAR", "")
+
+	globalPath, err := profile.GlobalPath()
+	if err != nil {
+		t.Fatalf("GlobalPath() error: %v", err)
+	}
+	gp := profile.NewProfile()
+	gp.Mods = []string{"os/ubuntu"}
+	gp.PassthroughEnv = []string{"TEST_SET_VAR", "TEST_UNSET_VAR"}
+	if err := gp.SaveTo(globalPath); err != nil {
+		t.Fatalf("SaveTo(global) error: %v", err)
+	}
+
+	projectDir := filepath.Join(t.TempDir(), "my-app")
+	sec := buildContainerSection(projectDir, nil)
+
+	var foundRuntime, foundPassthrough, foundSet, foundUnset bool
+	for _, item := range sec.Items {
+		if item.Label == "Runtime" && item.Value == "Apple Containers" {
+			foundRuntime = true
+		}
+		if item.Label == "Passthrough" && item.Value == "2 configured" {
+			foundPassthrough = true
+		}
+		if item.IsList && item.Value == "TEST_SET_VAR (set)" && item.Status == ui.StatusOK {
+			foundSet = true
+		}
+		if item.IsList && item.Value == "TEST_UNSET_VAR (not set on host)" && item.Status == ui.StatusWarning {
+			foundUnset = true
+		}
+	}
+
+	if !foundRuntime {
+		t.Errorf("expected Runtime item with Apple Containers, got items: %+v", sec.Items)
+	}
+	if !foundPassthrough {
+		t.Errorf("expected Passthrough header item, got items: %+v", sec.Items)
+	}
+	if !foundSet {
+		t.Errorf("expected TEST_SET_VAR (set) list item, got items: %+v", sec.Items)
+	}
+	if !foundUnset {
+		t.Errorf("expected TEST_UNSET_VAR (not set on host) list item, got items: %+v", sec.Items)
+	}
+}

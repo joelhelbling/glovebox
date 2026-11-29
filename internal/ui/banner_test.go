@@ -10,6 +10,8 @@ func TestBannerRender(t *testing.T) {
 
 	info := BannerInfo{
 		Workspace:       "~/code/myproject",
+		OS:              "ubuntu",
+		Runtime:         "Apple Containers",
 		Image:           "glovebox:myproject-abc123",
 		Container:       "glovebox-myproject-abc123",
 		ContainerStatus: "new",
@@ -24,6 +26,9 @@ func TestBannerRender(t *testing.T) {
 	}
 	if !strings.Contains(output, "~/code/myproject") {
 		t.Error("expected banner to contain workspace path")
+	}
+	if !strings.Contains(output, "Runtime") || !strings.Contains(output, "Apple Containers") {
+		t.Error("expected banner to contain runtime name")
 	}
 	if !strings.Contains(output, "glovebox:myproject-abc123") {
 		t.Error("expected banner to contain image name")
@@ -52,11 +57,14 @@ func TestBannerRenderWithoutEnv(t *testing.T) {
 
 	output := banner.Render(info)
 
-	// Should not contain "Env" line when no passthrough vars
+	// Should not contain "Env" or "Runtime" lines when omitted
 	lines := strings.Split(output, "\n")
 	for _, line := range lines {
 		if strings.Contains(line, "Env") {
 			t.Error("expected banner to not contain 'Env' line when no passthrough vars")
+		}
+		if strings.Contains(line, "Runtime") {
+			t.Error("expected banner to not contain 'Runtime' line when Runtime is empty")
 		}
 	}
 }
