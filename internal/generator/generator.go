@@ -119,7 +119,7 @@ func GenerateBase(modIDs []string) (string, error) {
 	b.WriteString("ENTRYPOINT [\"/usr/local/bin/entrypoint.sh\"]\n")
 
 	// Determine default shell
-	defaultShell := determineDefaultShell(mods)
+	defaultShell := DetermineDefaultShell(mods)
 	b.WriteString(fmt.Sprintf("CMD [\"%s\"]\n", defaultShell))
 
 	return b.String(), nil
@@ -223,8 +223,8 @@ func collectEnvVars(mods []*mod.Mod) map[string]string {
 	return result
 }
 
-// determineDefaultShell finds the last shell specified by mods
-func determineDefaultShell(mods []*mod.Mod) string {
+// DetermineDefaultShell finds the last shell specified by mods.
+func DetermineDefaultShell(mods []*mod.Mod) string {
 	shell := "bash" // default
 	for _, m := range mods {
 		if m.UserShell != "" {
@@ -232,4 +232,20 @@ func determineDefaultShell(mods []*mod.Mod) string {
 		}
 	}
 	return shell
+}
+
+// ResolveDefaultShell resolves the default shell for a list of mod IDs.
+// It uses mod.LoadMultiple to resolve dependencies, falling back to loading
+// individual mods if dependency resolution fails.
+func ResolveDefaultShell(modIDs []string) string {
+	mods, err := mod.LoadMultiple(modIDs)
+	if err != nil {
+		mods = make([]*mod.Mod, 0, len(modIDs))
+		for _, id := range modIDs {
+			if m, loadErr := mod.Load(id); loadErr == nil {
+				mods = append(mods, m)
+			}
+		}
+	}
+	return DetermineDefaultShell(mods)
 }

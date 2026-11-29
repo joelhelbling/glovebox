@@ -115,13 +115,38 @@ func (a *AppleRuntime) ContainerRunning(name string) bool {
 	if err != nil {
 		return false
 	}
+	return parseContainerRunning(output)
+}
+
+// parseContainerRunning parses `container inspect` JSON output and reports whether
+// the container is running. Supports both object status ({"status": {"state": "running"}})
+// and legacy string status ({"status": "running"}).
+func parseContainerRunning(output []byte) bool {
 	var containers []struct {
-		Status string `json:"status"`
+		Status json.RawMessage `json:"status"`
 	}
-	if err := json.Unmarshal(output, &containers); err != nil {
+	if err := json.Unmarshal(output, &containers); err != nil || len(containers) == 0 {
 		return false
 	}
-	return len(containers) > 0 && containers[0].Status == "running"
+
+	raw := containers[0].Status
+	if len(raw) == 0 {
+		return false
+	}
+
+	var statusObj struct {
+		State string `json:"state"`
+	}
+	if err := json.Unmarshal(raw, &statusObj); err == nil {
+		return statusObj.State == "running"
+	}
+
+	var statusStr string
+	if err := json.Unmarshal(raw, &statusStr); err == nil {
+		return statusStr == "running"
+	}
+
+	return false
 }
 
 // buildRunArgs constructs the argument list for `container run`.
@@ -165,22 +190,36 @@ func (a *AppleRuntime) StartInteractive(name string) error {
 }
 
 // buildAttachArgs constructs the argument list for `container exec` when attaching to a running container.
-func (a *AppleRuntime) buildAttachArgs(name, shell string) []string {
+func (a *AppleRuntime) buildAttachArgs(name, workspacePath, shell string) []string {
+	args := []string{"exec", "-it"}
+	if workspacePath != "" {
+		args = append(args, "-w", workspacePath)
+	}
 	if shell == "" {
 		shell = "/bin/sh"
 	}
-	return []string{"exec", "-it", name, shell}
+	args = append(args, name, shell)
+	return args
 }
 
 // Attach connects to a running container. Apple Containers has no `attach`
-// command, so we use `container exec -it <name> <shell>` instead.
-func (a *AppleRuntime) Attach(name, shell string) error {
-	args := a.buildAttachArgs(name, shell)
+// command, so we use `container exec -it [-w <workspacePath>] <name> <shell>` instead.
+func (a *AppleRuntime) Attach(name, workspacePath, shell string) error {
+	args := a.buildAttachArgs(name, workspacePath, shell)
 	cmd := exec.Command("container", args...)
 	cmd.Stdin = a.io.Stdin
 	cmd.Stdout = a.io.Stdout
 	cmd.Stderr = a.io.Stderr
-	return a.normalizeExitError(cmd.Run())
+	err := cmd.Run()
+	if exitErr, ok := err.(*exec.ExitError); ok && exitErr.ExitCode() == 127 && shell != "" && shell != "/bin/sh" {
+		fallbackArgs := a.buildAttachArgs(name, workspacePath, "/bin/sh")
+		fallbackCmd := exec.Command("container", fallbackArgs...)
+		fallbackCmd.Stdin = a.io.Stdin
+		fallbackCmd.Stdout = a.io.Stdout
+		fallbackCmd.Stderr = a.io.Stderr
+		return a.normalizeExitError(fallbackCmd.Run())
+	}
+	return a.normalizeExitError(err)
 }
 
 func (a *AppleRuntime) RemoveContainer(name string) error {

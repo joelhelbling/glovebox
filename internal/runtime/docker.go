@@ -123,20 +123,34 @@ func (d *DockerRuntime) StartInteractive(name string) error {
 }
 
 // buildAttachArgs constructs the argument list for `docker exec` when attaching to a running container.
-func (d *DockerRuntime) buildAttachArgs(name, shell string) []string {
+func (d *DockerRuntime) buildAttachArgs(name, workspacePath, shell string) []string {
+	args := []string{"exec", "-it"}
+	if workspacePath != "" {
+		args = append(args, "-w", workspacePath)
+	}
 	if shell == "" {
 		shell = "/bin/sh"
 	}
-	return []string{"exec", "-it", name, shell}
+	args = append(args, name, shell)
+	return args
 }
 
-func (d *DockerRuntime) Attach(name, shell string) error {
-	args := d.buildAttachArgs(name, shell)
+func (d *DockerRuntime) Attach(name, workspacePath, shell string) error {
+	args := d.buildAttachArgs(name, workspacePath, shell)
 	cmd := exec.Command("docker", args...)
 	cmd.Stdin = d.io.Stdin
 	cmd.Stdout = d.io.Stdout
 	cmd.Stderr = d.io.Stderr
-	return d.normalizeExitError(cmd.Run())
+	err := cmd.Run()
+	if exitErr, ok := err.(*exec.ExitError); ok && exitErr.ExitCode() == 127 && shell != "" && shell != "/bin/sh" {
+		fallbackArgs := d.buildAttachArgs(name, workspacePath, "/bin/sh")
+		fallbackCmd := exec.Command("docker", fallbackArgs...)
+		fallbackCmd.Stdin = d.io.Stdin
+		fallbackCmd.Stdout = d.io.Stdout
+		fallbackCmd.Stderr = d.io.Stderr
+		return d.normalizeExitError(fallbackCmd.Run())
+	}
+	return d.normalizeExitError(err)
 }
 
 func (d *DockerRuntime) RemoveContainer(name string) error {

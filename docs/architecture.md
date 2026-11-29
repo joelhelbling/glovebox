@@ -54,10 +54,10 @@ This means you can install tools, configure editors, and customize your environm
 When you exit a Glovebox session, it detects changes and shows a summary:
 
 ```
-dev@glovebox /workspace (main)> brew install yq
+dev@glovebox /my-app (main)> brew install yq
 🍺  /home/linuxbrew/.linuxbrew/Cellar/yq/4.50.1: 10 files, 13MB
 
-dev@glovebox /workspace (main)> exit
+dev@glovebox /my-app (main)> exit
 
   ┃ Session ended · container has uncommitted changes:
   ┃

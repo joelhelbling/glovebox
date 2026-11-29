@@ -122,7 +122,7 @@ func runRun(cmd *cobra.Command, args []string) error {
 	if containerRunning {
 		// Container is already running - attach to it
 		colorYellow.Printf("Attaching to running container...\n")
-		return attachToContainer(containerName, absPath)
+		return attachToContainer(containerName, absPath, workspacePath)
 	}
 
 	if containerExists {
@@ -142,8 +142,8 @@ func runRun(cmd *cobra.Command, args []string) error {
 }
 
 // attachToContainer attaches to a running container
-func attachToContainer(containerName, absPath string) error {
-	return rt.Attach(containerName, getEffectiveShell(absPath))
+func attachToContainer(containerName, absPath, workspacePath string) error {
+	return rt.Attach(containerName, workspacePath, getEffectiveShell(absPath))
 }
 
 // startContainer starts an existing stopped container
@@ -257,26 +257,21 @@ func isNoiseFile(path string) bool {
 	return false
 }
 
-// isWorkspacePath returns true if path matches "/workspace" or any of the given workspacePaths.
-func isWorkspacePath(path string, workspacePaths []string) bool {
+// isWorkspacePath returns true if path matches "/workspace" or workspacePath.
+func isWorkspacePath(path, workspacePath string) bool {
 	if path == "/workspace" || strings.HasPrefix(path, "/workspace/") {
 		return true
 	}
-	for _, wp := range workspacePaths {
-		wp = strings.TrimRight(wp, "/")
-		if wp == "" {
-			continue
-		}
-		if path == wp || strings.HasPrefix(path, wp+"/") {
-			return true
-		}
+	wp := strings.TrimRight(workspacePath, "/")
+	if wp != "" && (path == wp || strings.HasPrefix(path, wp+"/")) {
+		return true
 	}
 	return false
 }
 
 // filterNoise takes all changes and returns only meaningful ones.
 // It automatically filters parent directories if all their descendants are noise.
-func filterNoise(changes []string, workspacePaths ...string) []string {
+func filterNoise(changes []string, workspacePath string) []string {
 	// First pass: identify all noisy file paths
 	noisyPaths := make(map[string]bool)
 	allPaths := make(map[string]string) // path -> change type
@@ -290,7 +285,7 @@ func filterNoise(changes []string, workspacePaths ...string) []string {
 		path := parts[1]
 
 		// Skip workspace (on host)
-		if isWorkspacePath(path, workspacePaths) {
+		if isWorkspacePath(path, workspacePath) {
 			continue
 		}
 
@@ -327,7 +322,7 @@ func filterNoise(changes []string, workspacePaths ...string) []string {
 		}
 		path := parts[1]
 
-		if isWorkspacePath(path, workspacePaths) {
+		if isWorkspacePath(path, workspacePath) {
 			continue
 		}
 
@@ -347,9 +342,9 @@ func isNoiseChange(path string) bool {
 
 // summarizeChanges filters and summarizes container changes for display.
 // Returns nil if only noise changes were detected.
-func summarizeChanges(changes []string, workspacePaths ...string) []string {
+func summarizeChanges(changes []string, workspacePath string) []string {
 	// Filter out noise first
-	meaningful := filterNoise(changes, workspacePaths...)
+	meaningful := filterNoise(changes, workspacePath)
 	if len(meaningful) == 0 {
 		return nil
 	}
