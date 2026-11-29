@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -10,6 +11,7 @@ import (
 	"github.com/joelhelbling/glovebox/internal/docker"
 	"github.com/joelhelbling/glovebox/internal/generator"
 	"github.com/joelhelbling/glovebox/internal/profile"
+	"github.com/joelhelbling/glovebox/internal/runtime"
 	"github.com/joelhelbling/glovebox/internal/ui"
 	"github.com/spf13/cobra"
 )
@@ -27,7 +29,7 @@ func init() {
 
 func runStatus(cmd *cobra.Command, args []string) error {
 	rtErr := ensureRuntime()
-	if rtErr != nil && runtimeOverride != "" && strings.Contains(rtErr.Error(), "unknown runtime") {
+	if rtErr != nil && errors.Is(rtErr, runtime.ErrUnknownRuntime) {
 		return rtErr
 	}
 

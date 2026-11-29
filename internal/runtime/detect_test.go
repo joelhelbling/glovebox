@@ -1,6 +1,7 @@
 package runtime
 
 import (
+	"errors"
 	"testing"
 )
 
@@ -34,7 +35,10 @@ func TestDetect_withOverride(t *testing.T) {
 	t.Run("unknown override errors", func(t *testing.T) {
 		_, err := Detect("nonexistent-runtime", Stdio{})
 		if err == nil {
-			t.Error("expected error for unknown runtime")
+			t.Fatal("expected error for unknown runtime")
+		}
+		if !errors.Is(err, ErrUnknownRuntime) {
+			t.Errorf("expected errors.Is(err, ErrUnknownRuntime), got: %v", err)
 		}
 	})
 }

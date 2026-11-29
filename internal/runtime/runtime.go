@@ -9,6 +9,9 @@ import (
 // ErrNotSupported is returned when an operation is not supported by the runtime.
 var ErrNotSupported = errors.New("operation not supported by this runtime")
 
+// ErrUnknownRuntime is returned when an unrecognized runtime override is specified.
+var ErrUnknownRuntime = errors.New("unknown runtime")
+
 // Runtime abstracts a container runtime.
 type Runtime interface {
 	// Name returns the human-readable runtime name (e.g., "Docker", "Apple Containers").
@@ -73,4 +76,17 @@ type Stdio struct {
 	Stdin  io.Reader
 	Stdout io.Writer
 	Stderr io.Writer
+}
+
+// resolveAttachShell selects the shell to use when attaching to a running container.
+// If shell is empty or "/bin/sh", it returns "/bin/sh" without invoking exists.
+// Otherwise, if exists is provided and reports that shell is not available, it falls back to "/bin/sh".
+func resolveAttachShell(shell string, exists func(string) bool) string {
+	if shell == "" || shell == "/bin/sh" {
+		return "/bin/sh"
+	}
+	if exists != nil && !exists(shell) {
+		return "/bin/sh"
+	}
+	return shell
 }

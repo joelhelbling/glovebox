@@ -136,21 +136,15 @@ func (d *DockerRuntime) buildAttachArgs(name, workspacePath, shell string) []str
 }
 
 func (d *DockerRuntime) Attach(name, workspacePath, shell string) error {
-	args := d.buildAttachArgs(name, workspacePath, shell)
+	resolvedShell := resolveAttachShell(shell, func(s string) bool {
+		return exec.Command("docker", "exec", name, "sh", "-c", `command -v "$1" >/dev/null 2>&1`, "--", s).Run() == nil
+	})
+	args := d.buildAttachArgs(name, workspacePath, resolvedShell)
 	cmd := exec.Command("docker", args...)
 	cmd.Stdin = d.io.Stdin
 	cmd.Stdout = d.io.Stdout
 	cmd.Stderr = d.io.Stderr
-	err := cmd.Run()
-	if exitErr, ok := err.(*exec.ExitError); ok && exitErr.ExitCode() == 127 && shell != "" && shell != "/bin/sh" {
-		fallbackArgs := d.buildAttachArgs(name, workspacePath, "/bin/sh")
-		fallbackCmd := exec.Command("docker", fallbackArgs...)
-		fallbackCmd.Stdin = d.io.Stdin
-		fallbackCmd.Stdout = d.io.Stdout
-		fallbackCmd.Stderr = d.io.Stderr
-		return d.normalizeExitError(fallbackCmd.Run())
-	}
-	return d.normalizeExitError(err)
+	return d.normalizeExitError(cmd.Run())
 }
 
 func (d *DockerRuntime) RemoveContainer(name string) error {

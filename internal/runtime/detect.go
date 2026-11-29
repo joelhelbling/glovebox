@@ -37,7 +37,7 @@ func detectOverride(name string, io Stdio) (DetectResult, error) {
 		}
 		return DetectResult{Runtime: NewApple(io)}, nil
 	default:
-		return DetectResult{}, fmt.Errorf("unknown runtime %q (available: apple, docker)", name)
+		return DetectResult{}, fmt.Errorf("%w %q (available: apple, docker)", ErrUnknownRuntime, name)
 	}
 }
 
