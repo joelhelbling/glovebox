@@ -244,7 +244,7 @@ func buildContainerSection(cwd string, rtErr error) ui.StatusSection {
 		for _, envName := range envVars {
 			if os.Getenv(envName) != "" {
 				section.Items = append(section.Items,
-					ui.StatusItem{Value: envName + " (set)", IsList: true, Indent: 1, Status: ui.StatusOK},
+					ui.StatusItem{Value: envName + " (set on host)", IsList: true, Indent: 1, Status: ui.StatusOK},
 				)
 			} else {
 				section.Items = append(section.Items,

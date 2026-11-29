@@ -32,7 +32,7 @@ Examples:
   glovebox add --base zsh neovim
   glovebox add custom/my-tool`,
 	Args:              cobra.MinimumNArgs(1),
-	ValidArgsFunction: completeAvailableMods,
+	ValidArgsFunction: completeAddMods,
 	RunE:              runAdd,
 }
 
@@ -181,19 +181,18 @@ func resolveModID(modID string, profileOS string) (string, *mod.Mod, error) {
 		return resolveBareModID(modID, profileOS)
 	}
 
-	// First, try to load the exact mod ID
-	m, err := mod.Load(modID)
-	if err == nil {
-		return modID, m, nil
-	}
-
-	// If not found and we have a profile OS, try with OS suffix
-	if profileOS != "" {
+	// If we have a profile OS and modID isn't already qualified with it, prefer the
+	// OS-specific variant (e.g., ai/claude-code-alpine over ai/claude-code on Alpine).
+	if profileOS != "" && !strings.HasSuffix(modID, "-"+profileOS) {
 		osVariantID := modID + "-" + profileOS
-		m, err = mod.Load(osVariantID)
-		if err == nil {
+		if m, err := mod.Load(osVariantID); err == nil {
 			return osVariantID, m, nil
 		}
+	}
+
+	// Next, try to load the exact mod ID
+	if m, err := mod.Load(modID); err == nil {
+		return modID, m, nil
 	}
 
 	// Check if there are any OS variants available for this base name
@@ -315,18 +314,43 @@ func stripOSSuffix(id string) string {
 	return id
 }
 
-// completeAvailableMods provides dynamic shell completion for available mods,
+// completeAddMods provides dynamic shell completion for `glovebox add`,
+// excluding mods already present in the target profile as well as already-specified args.
+func completeAddMods(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
+	var installed []string
+	var p *profile.Profile
+	var err error
+	if addBase {
+		p, err = profile.LoadGlobal()
+	} else if cwd, cwdErr := os.Getwd(); cwdErr == nil {
+		p, err = profile.LoadEffective(cwd)
+	}
+	if err == nil && p != nil {
+		installed = p.Mods
+	}
+	return completeModsExcluding(args, toComplete, installed)
+}
+
+// completeAvailableMods provides dynamic shell completion for all available mods,
 // consolidating OS-specific variants to their base ID and excluding already-specified args.
 func completeAvailableMods(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
+	return completeModsExcluding(args, toComplete, nil)
+}
+
+func completeModsExcluding(args []string, toComplete string, extraExcluded []string) ([]string, cobra.ShellCompDirective) {
 	modsByCategory, err := mod.ListAll()
 	if err != nil {
 		return nil, cobra.ShellCompDirectiveNoFileComp
 	}
 
-	used := make(map[string]bool, len(args))
+	used := make(map[string]bool, len(args)+len(extraExcluded))
 	for _, arg := range args {
 		used[arg] = true
 		used[stripOSSuffix(arg)] = true
+	}
+	for _, id := range extraExcluded {
+		used[id] = true
+		used[stripOSSuffix(id)] = true
 	}
 
 	consolidated := make(map[string]bool)

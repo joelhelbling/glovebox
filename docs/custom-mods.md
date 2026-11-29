@@ -59,6 +59,10 @@ env:
   MY_VAR: value
   PATH: /some/path:$PATH
 
+# Host environment variables this mod recommends passing through (optional)
+suggested_env:
+  - MY_API_KEY
+
 # Set as default shell (optional)
 user_shell: /usr/bin/zsh
 ```
@@ -75,6 +79,7 @@ user_shell: /usr/bin/zsh
 | `run_as_root` | No | Shell commands run as root |
 | `run_as_user` | No | Shell commands run as ubuntu user |
 | `env` | No | Environment variables to set |
+| `suggested_env` | No | Host environment variable names recommended for `passthrough_env` (e.g., API keys) |
 | `user_shell` | No | Set as default shell |
 
 ### Package Installation

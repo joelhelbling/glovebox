@@ -176,6 +176,10 @@ category: %s
 # env:
 #   MY_VAR: value
 
+# Host environment variables this mod recommends passing through (optional)
+# suggested_env:
+#   - MY_API_KEY
+
 # Set as default shell (optional, use full path)
 # user_shell: /usr/bin/bash
 `, modName, category)
@@ -200,24 +204,31 @@ category: %s
 	return nil
 }
 
-func runModCat(cmd *cobra.Command, args []string) error {
-	id := args[0]
+func resolveModCatID(id string) (string, error) {
+	cwd, cwdErr := os.Getwd()
+	var effectiveOS string
+	if cwdErr == nil {
+		effectiveOS = getEffectiveOS(cwd)
+	}
+	resolvedID, _, resolveErr := resolveModID(id, effectiveOS)
+	if resolveErr == nil {
+		return resolvedID, nil
+	}
+	if _, _, rawErr := mod.LoadRaw(id); rawErr == nil {
+		return id, nil
+	}
+	return "", resolveErr
+}
 
-	data, _, err := mod.LoadRaw(id)
+func runModCat(cmd *cobra.Command, args []string) error {
+	resolvedID, err := resolveModCatID(args[0])
 	if err != nil {
-		cwd, cwdErr := os.Getwd()
-		var effectiveOS string
-		if cwdErr == nil {
-			effectiveOS = getEffectiveOS(cwd)
-		}
-		resolvedID, _, resolveErr := resolveModID(id, effectiveOS)
-		if resolveErr != nil {
-			return resolveErr
-		}
-		data, _, err = mod.LoadRaw(resolvedID)
-		if err != nil {
-			return err
-		}
+		return err
+	}
+
+	data, _, err := mod.LoadRaw(resolvedID)
+	if err != nil {
+		return err
 	}
 
 	// Write raw YAML to stdout (no trailing newline if content already has one)
