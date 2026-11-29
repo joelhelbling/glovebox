@@ -138,8 +138,12 @@ func offerPostInitOptions(reader *bufio.Reader, profilePath string, isBase bool)
 	fmt.Println("  4) Done (show next steps)")
 	fmt.Print("\nSelect option [1]: ")
 
-	input, _ := reader.ReadString('\n')
+	input, err := reader.ReadString('\n')
 	input = strings.TrimSpace(input)
+	if err != nil && input == "" {
+		showNextSteps(isBase)
+		return
+	}
 
 	switch input {
 	case "1", "":
@@ -164,9 +168,6 @@ func offerPostInitOptions(reader *bufio.Reader, profilePath string, isBase bool)
 		if modName != "" {
 			createCustomMod(modName, isBase)
 		}
-	case "4":
-		// Show next steps
-		showNextSteps(isBase)
 	default:
 		// Show next steps
 		showNextSteps(isBase)

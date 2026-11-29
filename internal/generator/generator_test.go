@@ -53,7 +53,7 @@ func TestDetermineDefaultShell(t *testing.T) {
 		mods := []*mod.Mod{
 			{Name: "ubuntu", Category: "os"},
 		}
-		result := determineDefaultShell(mods)
+		result := DetermineDefaultShell(mods)
 		if result != "bash" {
 			t.Errorf("expected 'bash' default, got %q", result)
 		}
@@ -63,7 +63,7 @@ func TestDetermineDefaultShell(t *testing.T) {
 		mods := []*mod.Mod{
 			{Name: "fish", UserShell: "/usr/bin/fish"},
 		}
-		result := determineDefaultShell(mods)
+		result := DetermineDefaultShell(mods)
 		if result != "/usr/bin/fish" {
 			t.Errorf("expected '/usr/bin/fish', got %q", result)
 		}
@@ -75,16 +75,36 @@ func TestDetermineDefaultShell(t *testing.T) {
 			{Name: "zsh", UserShell: "zsh"},
 			{Name: "fish", UserShell: "fish"},
 		}
-		result := determineDefaultShell(mods)
+		result := DetermineDefaultShell(mods)
 		if result != "fish" {
 			t.Errorf("expected 'fish' (last), got %q", result)
 		}
 	})
 
 	t.Run("empty mods returns bash", func(t *testing.T) {
-		result := determineDefaultShell([]*mod.Mod{})
+		result := DetermineDefaultShell([]*mod.Mod{})
 		if result != "bash" {
 			t.Errorf("expected 'bash' default, got %q", result)
+		}
+	})
+}
+
+func TestResolveDefaultShell(t *testing.T) {
+	t.Run("resolves shell from mod IDs", func(t *testing.T) {
+		if got := ResolveDefaultShell([]string{"os/ubuntu", "shells/zsh-ubuntu"}); got != "/usr/bin/zsh" {
+			t.Errorf("ResolveDefaultShell() = %q, want %q", got, "/usr/bin/zsh")
+		}
+	})
+
+	t.Run("falls back to individual mod loading when an unknown mod is present", func(t *testing.T) {
+		if got := ResolveDefaultShell([]string{"nonexistent/mod", "shells/fish-ubuntu"}); got != "/usr/bin/fish" {
+			t.Errorf("ResolveDefaultShell() = %q, want %q", got, "/usr/bin/fish")
+		}
+	})
+
+	t.Run("defaults to bash when no shell mod present", func(t *testing.T) {
+		if got := ResolveDefaultShell([]string{"os/ubuntu"}); got != "bash" {
+			t.Errorf("ResolveDefaultShell() = %q, want %q", got, "bash")
 		}
 	})
 }

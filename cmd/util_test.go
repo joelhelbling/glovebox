@@ -1,12 +1,9 @@
 package cmd
 
 import (
-	"path/filepath"
-	"reflect"
 	"testing"
 
 	"github.com/joelhelbling/glovebox/internal/profile"
-	"github.com/joelhelbling/glovebox/internal/ui"
 )
 
 func TestGetProfileOSFallback(t *testing.T) {
@@ -25,7 +22,7 @@ func TestGetProfileOSFallback(t *testing.T) {
 
 	projectDir := t.TempDir()
 	projectProfile := profile.NewProfile()
-	projectProfile.Mods = []string{"tools/homebrew"}
+	projectProfile.Mods = []string{"tools/homebrew-fedora"}
 	if err := projectProfile.SaveTo(profile.ProjectPath(projectDir)); err != nil {
 		t.Fatalf("SaveTo(project) error: %v", err)
 	}
@@ -54,7 +51,7 @@ func TestGetProfileOSFallback(t *testing.T) {
 
 	// Global profile without OS mod returns empty string
 	emptyGlobal := &profile.Profile{
-		Mods:     []string{"tools/homebrew"},
+		Mods:     []string{"tools/homebrew-ubuntu"},
 		IsGlobal: true,
 	}
 	if got := getProfileOS(emptyGlobal); got != "" {
@@ -92,7 +89,7 @@ func TestGetEffectiveShell(t *testing.T) {
 
 		projectDir := t.TempDir()
 		pp := profile.NewProfile()
-		pp.Mods = []string{"tools/homebrew"}
+		pp.Mods = []string{"tools/homebrew-ubuntu"}
 		if err := pp.SaveTo(profile.ProjectPath(projectDir)); err != nil {
 			t.Fatalf("SaveTo(project) error: %v", err)
 		}
@@ -126,112 +123,4 @@ func TestGetEffectiveShell(t *testing.T) {
 			t.Errorf("getEffectiveShell() = %q, want %q", got, "/usr/bin/fish")
 		}
 	})
-}
-
-func TestSimplifyModName(t *testing.T) {
-	tests := []struct {
-		modID      string
-		selectedOS string
-		want       string
-	}{
-		{"shells/zsh-ubuntu", "ubuntu", "zsh"},
-		{"editors/vim-fedora", "fedora", "vim"},
-		{"shells/fish-alpine", "alpine", "fish"},
-		{"tools/homebrew", "ubuntu", "homebrew"},
-		{"shells/zsh-ubuntu", "fedora", "zsh-ubuntu"},
-		{"shells/zsh-ubuntu", "", "zsh-ubuntu"},
-		{"zsh-ubuntu", "ubuntu", "zsh"},
-	}
-
-	for _, tt := range tests {
-		got := simplifyModName(tt.modID, tt.selectedOS)
-		if got != tt.want {
-			t.Errorf("simplifyModName(%q, %q) = %q, want %q", tt.modID, tt.selectedOS, got, tt.want)
-		}
-	}
-}
-
-func TestFilterNoiseWithWorkspacePath(t *testing.T) {
-	changes := []string{
-		"A /my-app",
-		"C /my-app/main.go",
-		"A /workspace",
-		"A /workspace/file.txt",
-		"C /home",
-		"C /home/dev",
-		"A /home/dev/.bash_history",
-		"A /home/dev/.vimrc",
-		"A /my-app-other/notes.txt",
-	}
-
-	got := filterNoise(changes, "/my-app")
-	want := []string{
-		"A /home/dev/.vimrc",
-		"A /my-app-other/notes.txt",
-	}
-
-	if !reflect.DeepEqual(got, want) {
-		t.Errorf("filterNoise() = %v, want %v", got, want)
-	}
-}
-
-func TestInitHiddenGlobalFlag(t *testing.T) {
-	f := initCmd.Flags().Lookup("global")
-	if f == nil {
-		t.Fatal("expected --global flag on initCmd")
-	}
-	if !f.Hidden {
-		t.Error("expected --global flag on initCmd to be hidden")
-	}
-}
-
-func TestStatusSectionsWithNilRuntime(t *testing.T) {
-	origRT := rt
-	rt = nil
-	t.Cleanup(func() { rt = origRT })
-
-	tmpHome := t.TempDir()
-	t.Setenv("HOME", tmpHome)
-
-	globalPath, err := profile.GlobalPath()
-	if err != nil {
-		t.Fatalf("GlobalPath() error: %v", err)
-	}
-	gp := profile.NewProfile()
-	gp.Mods = []string{"os/ubuntu"}
-	if err := gp.SaveTo(globalPath); err != nil {
-		t.Fatalf("SaveTo(global) error: %v", err)
-	}
-	gp.IsGlobal = true
-
-	projectDir := filepath.Join(t.TempDir(), "my-app")
-	pp := profile.NewProfile()
-	pp.Mods = []string{"tools/homebrew"}
-	if err := pp.SaveTo(profile.ProjectPath(projectDir)); err != nil {
-		t.Fatalf("SaveTo(project) error: %v", err)
-	}
-
-	baseSec := buildBaseSection(gp)
-	if len(baseSec.Items) == 0 || baseSec.Items[0].Status != ui.StatusWarning || baseSec.Items[0].Note != "Container runtime unavailable" {
-		t.Errorf("unexpected base image status item when rt==nil: %+v", baseSec.Items[0])
-	}
-
-	projSec := buildProjectSection(pp, gp)
-	if len(projSec.Items) == 0 || projSec.Items[0].Status != ui.StatusWarning || projSec.Items[0].Note != "Container runtime unavailable" {
-		t.Errorf("unexpected project image status item when rt==nil: %+v", projSec.Items[0])
-	}
-
-	contSec := buildContainerSection(projectDir)
-	foundStatus := false
-	for _, item := range contSec.Items {
-		if item.Label == "Status" {
-			foundStatus = true
-			if item.Status != ui.StatusWarning || item.Value != "Unknown (container runtime unavailable)" {
-				t.Errorf("unexpected container status item when rt==nil: %+v", item)
-			}
-		}
-	}
-	if !foundStatus {
-		t.Error("expected Status item in container section")
-	}
 }

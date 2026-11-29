@@ -76,8 +76,16 @@ func TestAppleRuntime_buildRunArgs(t *testing.T) {
 func TestAppleRuntime_buildAttachArgs(t *testing.T) {
 	rt := NewApple(Stdio{})
 
-	t.Run("custom shell", func(t *testing.T) {
-		args := rt.buildAttachArgs("my-container", "/usr/bin/fish")
+	t.Run("with workspacePath and custom shell", func(t *testing.T) {
+		args := rt.buildAttachArgs("my-container", "/project", "/usr/bin/fish")
+		want := []string{"exec", "-it", "-w", "/project", "my-container", "/usr/bin/fish"}
+		if strings.Join(args, " ") != strings.Join(want, " ") {
+			t.Errorf("expected %v, got %v", want, args)
+		}
+	})
+
+	t.Run("empty workspacePath omits -w", func(t *testing.T) {
+		args := rt.buildAttachArgs("my-container", "", "/usr/bin/fish")
 		want := []string{"exec", "-it", "my-container", "/usr/bin/fish"}
 		if strings.Join(args, " ") != strings.Join(want, " ") {
 			t.Errorf("expected %v, got %v", want, args)
@@ -85,8 +93,8 @@ func TestAppleRuntime_buildAttachArgs(t *testing.T) {
 	})
 
 	t.Run("empty shell defaults to /bin/sh", func(t *testing.T) {
-		args := rt.buildAttachArgs("my-container", "")
-		want := []string{"exec", "-it", "my-container", "/bin/sh"}
+		args := rt.buildAttachArgs("my-container", "/project", "")
+		want := []string{"exec", "-it", "-w", "/project", "my-container", "/bin/sh"}
 		if strings.Join(args, " ") != strings.Join(want, " ") {
 			t.Errorf("expected %v, got %v", want, args)
 		}
@@ -132,6 +140,49 @@ func TestAppleRuntime_normalizeExitError(t *testing.T) {
 			t.Errorf("expected nil, got %v", err)
 		}
 	})
+}
+
+func TestAppleRuntime_parseContainerRunning(t *testing.T) {
+	tests := []struct {
+		name   string
+		output string
+		want   bool
+	}{
+		{
+			name:   "object form running",
+			output: `[{"status": {"state": "running", "pid": 1234}}]`,
+			want:   true,
+		},
+		{
+			name:   "object form stopped",
+			output: `[{"status": {"state": "stopped"}}]`,
+			want:   false,
+		},
+		{
+			name:   "string form running",
+			output: `[{"status": "running"}]`,
+			want:   true,
+		},
+		{
+			name:   "string form stopped",
+			output: `[{"status": "stopped"}]`,
+			want:   false,
+		},
+		{
+			name:   "empty array",
+			output: `[]`,
+			want:   false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := parseContainerRunning([]byte(tt.output))
+			if got != tt.want {
+				t.Errorf("parseContainerRunning(%s) = %v, want %v", tt.output, got, tt.want)
+			}
+		})
+	}
 }
 
 func TestMatchesFilter(t *testing.T) {

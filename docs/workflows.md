@@ -107,7 +107,7 @@ passthrough_env:
   - ANTHROPIC_API_KEY
 ```
 
-Rebuild isn't needed—`passthrough_env` applies to newly created containers. If a container already exists for a project, run `glovebox reset` so the next `glovebox run` picks up the new environment variables.
+Rebuild isn't needed—`passthrough_env` applies to newly created containers. If a container already exists for a project, run `glovebox reset` so the next `glovebox run` picks up the new environment variables. Note that `glovebox reset` discards uncommitted container changes (on Docker, run `glovebox commit` first if you want to keep them).
 
 ### Use
 

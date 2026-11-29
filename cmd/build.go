@@ -44,7 +44,9 @@ func init() {
 }
 
 func runBuild(cmd *cobra.Command, args []string) error {
-	if !buildGenerate {
+	if buildGenerate {
+		_ = ensureRuntime()
+	} else {
 		if err := ensureRuntime(); err != nil {
 			return err
 		}

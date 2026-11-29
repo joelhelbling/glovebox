@@ -3,6 +3,7 @@ package cmd
 import (
 	"os"
 
+	"github.com/joelhelbling/glovebox/internal/generator"
 	"github.com/joelhelbling/glovebox/internal/mod"
 	"github.com/joelhelbling/glovebox/internal/profile"
 )
@@ -22,13 +23,10 @@ func collapsePath(path string) string {
 	return path
 }
 
-// getProfileOS returns the OS name from the profile's mods. If not found and
-// the profile is not the global profile, it falls back to the global profile.
-func getProfileOS(p *profile.Profile) string {
-	if p == nil {
-		return ""
-	}
-	for _, modID := range p.Mods {
+// findOSModName returns the Name of the first mod with Category == "os" in modIDs,
+// or an empty string if none is found.
+func findOSModName(modIDs []string) string {
+	for _, modID := range modIDs {
 		m, err := mod.Load(modID)
 		if err != nil {
 			continue
@@ -37,18 +35,22 @@ func getProfileOS(p *profile.Profile) string {
 			return m.Name
 		}
 	}
+	return ""
+}
+
+// getProfileOS returns the OS name from the profile's mods. If not found and
+// the profile is not the global profile, it falls back to the global profile.
+func getProfileOS(p *profile.Profile) string {
+	if p == nil {
+		return ""
+	}
+	if osName := findOSModName(p.Mods); osName != "" {
+		return osName
+	}
 	if !p.IsGlobal {
 		globalProfile, err := profile.LoadGlobal()
 		if err == nil && globalProfile != nil {
-			for _, modID := range globalProfile.Mods {
-				m, err := mod.Load(modID)
-				if err != nil {
-					continue
-				}
-				if m.Category == "os" {
-					return m.Name
-				}
-			}
+			return findOSModName(globalProfile.Mods)
 		}
 	}
 	return ""
@@ -67,8 +69,7 @@ func getEffectiveOS(projectDir string) string {
 }
 
 // getEffectiveShell resolves the configured user shell for projectDir by
-// inspecting mods from the global profile followed by the project profile,
-// returning the last non-empty UserShell (defaulting to "bash").
+// collecting global and project mod IDs and delegating to generator.ResolveDefaultShell.
 func getEffectiveShell(projectDir string) string {
 	var modIDs []string
 	if globalProfile, err := profile.LoadGlobal(); err == nil && globalProfile != nil {
@@ -78,15 +79,5 @@ func getEffectiveShell(projectDir string) string {
 		modIDs = append(modIDs, projectProfile.Mods...)
 	}
 
-	shell := "bash"
-	for _, modID := range modIDs {
-		m, err := mod.Load(modID)
-		if err != nil {
-			continue
-		}
-		if m.UserShell != "" {
-			shell = m.UserShell
-		}
-	}
-	return shell
+	return generator.ResolveDefaultShell(modIDs)
 }

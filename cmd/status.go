@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/joelhelbling/glovebox/internal/digest"
 	"github.com/joelhelbling/glovebox/internal/docker"
@@ -25,7 +26,10 @@ func init() {
 }
 
 func runStatus(cmd *cobra.Command, args []string) error {
-	_ = ensureRuntime()
+	rtErr := ensureRuntime()
+	if rtErr != nil && runtimeOverride != "" && strings.Contains(rtErr.Error(), "unknown runtime") {
+		return rtErr
+	}
 
 	cwd, err := os.Getwd()
 	if err != nil {
@@ -54,7 +58,7 @@ func runStatus(cmd *cobra.Command, args []string) error {
 	sections = append(sections, buildProjectSection(projectProfile, globalProfile))
 
 	// Container section
-	sections = append(sections, buildContainerSection(cwd))
+	sections = append(sections, buildContainerSection(cwd, rtErr))
 
 	// Render
 	status := ui.NewStatus()
@@ -81,7 +85,7 @@ func buildBaseSection(globalProfile *profile.Profile) ui.StatusSection {
 	imageNote := ""
 	if rt == nil {
 		imageStatus = ui.StatusWarning
-		imageNote = "Container runtime unavailable"
+		imageNote = "Not checked (runtime unavailable)"
 	} else if !rt.ImageExists("glovebox:base") {
 		imageStatus = ui.StatusWarning
 		imageNote = "Run 'glovebox build --base' to build."
@@ -132,7 +136,7 @@ func buildProjectSection(projectProfile *profile.Profile, globalProfile *profile
 	imageNote := ""
 	if rt == nil {
 		imageStatus = ui.StatusWarning
-		imageNote = "Container runtime unavailable"
+		imageNote = "Not checked (runtime unavailable)"
 	} else if !rt.ImageExists(imageName) {
 		imageStatus = ui.StatusWarning
 		imageNote = "Run 'glovebox build' to build."
@@ -169,7 +173,7 @@ func buildProjectSection(projectProfile *profile.Profile, globalProfile *profile
 	return section
 }
 
-func buildContainerSection(cwd string) ui.StatusSection {
+func buildContainerSection(cwd string, rtErr error) ui.StatusSection {
 	section := ui.StatusSection{Title: "Container"}
 
 	// Workspace
@@ -186,8 +190,13 @@ func buildContainerSection(cwd string) ui.StatusSection {
 	)
 
 	if rt == nil {
+		reason := "Container runtime unavailable"
+		if rtErr != nil {
+			reason = firstLine(rtErr.Error())
+		}
 		section.Items = append(section.Items,
-			ui.StatusItem{Label: "Status", Value: "Unknown (container runtime unavailable)", Status: ui.StatusWarning},
+			ui.StatusItem{Label: "Runtime", Value: reason, Status: ui.StatusWarning},
+			ui.StatusItem{Label: "Status", Value: "Unknown", Status: ui.StatusWarning},
 		)
 	} else if rt.ContainerExists(containerName) {
 		if rt.ContainerRunning(containerName) {
@@ -277,6 +286,13 @@ func getDockerfileStatusItems(p *profile.Profile, dockerfilePath string, generat
 	}
 
 	return items
+}
+
+func firstLine(s string) string {
+	if idx := strings.IndexByte(s, '\n'); idx >= 0 {
+		return s[:idx]
+	}
+	return s
 }
 
 func getContainerChanges(name string) ([]string, error) {

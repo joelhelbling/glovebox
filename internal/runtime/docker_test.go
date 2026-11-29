@@ -80,8 +80,16 @@ func TestDockerRuntime_buildRunArgs(t *testing.T) {
 func TestDockerRuntime_buildAttachArgs(t *testing.T) {
 	rt := NewDocker(Stdio{})
 
-	t.Run("custom shell", func(t *testing.T) {
-		args := rt.buildAttachArgs("my-container", "/usr/bin/zsh")
+	t.Run("with workspacePath and custom shell", func(t *testing.T) {
+		args := rt.buildAttachArgs("my-container", "/project", "/usr/bin/zsh")
+		want := []string{"exec", "-it", "-w", "/project", "my-container", "/usr/bin/zsh"}
+		if strings.Join(args, " ") != strings.Join(want, " ") {
+			t.Errorf("expected %v, got %v", want, args)
+		}
+	})
+
+	t.Run("empty workspacePath omits -w", func(t *testing.T) {
+		args := rt.buildAttachArgs("my-container", "", "/usr/bin/zsh")
 		want := []string{"exec", "-it", "my-container", "/usr/bin/zsh"}
 		if strings.Join(args, " ") != strings.Join(want, " ") {
 			t.Errorf("expected %v, got %v", want, args)
@@ -89,8 +97,8 @@ func TestDockerRuntime_buildAttachArgs(t *testing.T) {
 	})
 
 	t.Run("empty shell defaults to /bin/sh", func(t *testing.T) {
-		args := rt.buildAttachArgs("my-container", "")
-		want := []string{"exec", "-it", "my-container", "/bin/sh"}
+		args := rt.buildAttachArgs("my-container", "/project", "")
+		want := []string{"exec", "-it", "-w", "/project", "my-container", "/bin/sh"}
 		if strings.Join(args, " ") != strings.Join(want, " ") {
 			t.Errorf("expected %v, got %v", want, args)
 		}

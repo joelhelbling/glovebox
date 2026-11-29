@@ -31,6 +31,10 @@ func init() {
 }
 
 func runClone(cmd *cobra.Command, args []string) error {
+	if err := ensureRuntime(); err != nil {
+		return err
+	}
+
 	repoArg := args[0]
 
 	// Convert user/repo format to GitHub URL if it doesn't look like a URL
