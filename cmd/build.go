@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 
 	"github.com/joelhelbling/glovebox/internal/digest"
@@ -43,6 +44,12 @@ func init() {
 }
 
 func runBuild(cmd *cobra.Command, args []string) error {
+	if !buildGenerate {
+		if err := ensureRuntime(); err != nil {
+			return err
+		}
+	}
+
 	cwd, err := os.Getwd()
 	if err != nil {
 		return fmt.Errorf("getting current directory: %w", err)
@@ -75,7 +82,7 @@ func runBuild(cmd *cobra.Command, args []string) error {
 		return buildBaseImage()
 	}
 
-	return fmt.Errorf("no profile found. Run 'glovebox init' or 'glovebox init --global' first")
+	return fmt.Errorf("no profile found. Run 'glovebox init' or 'glovebox init --base' first")
 }
 
 func buildBaseImage() error {
@@ -84,7 +91,7 @@ func buildBaseImage() error {
 		return fmt.Errorf("loading global profile: %w", err)
 	}
 	if globalProfile == nil {
-		return fmt.Errorf("no global profile found. Run 'glovebox init --global' first")
+		return fmt.Errorf("no global profile found. Run 'glovebox init --base' first")
 	}
 
 	dockerfilePath := globalProfile.DockerfilePath()
@@ -111,7 +118,7 @@ func buildProjectImage(p *profile.Profile) error {
 
 	// Check if base image has changed since last project build
 	var baseDigest string
-	if rt.ImageExists("glovebox:base") {
+	if rt != nil && rt.ImageExists("glovebox:base") {
 		var err error
 		baseDigest, err = rt.GetImageDigest("glovebox:base")
 		if err != nil {
@@ -233,10 +240,7 @@ func buildImage(p *profile.Profile, dockerfilePath, imageName, newContent string
 	}
 
 	// Ensure directory exists
-	dockerfileDir := dockerfilePath[:len(dockerfilePath)-len("/Dockerfile")]
-	if dockerfileDir == "" {
-		dockerfileDir = "."
-	}
+	dockerfileDir := filepath.Dir(dockerfilePath)
 	if err := os.MkdirAll(dockerfileDir, 0755); err != nil {
 		return fmt.Errorf("creating directory: %w", err)
 	}
@@ -324,10 +328,7 @@ func showDiff(existing, new string) error {
 func runImageBuild(dockerfilePath, imageName string) error {
 	fmt.Printf("\nBuilding image %s...\n", imageName)
 
-	dockerfileDir := dockerfilePath[:len(dockerfilePath)-len("Dockerfile")]
-	if dockerfileDir == "" {
-		dockerfileDir = "."
-	}
+	dockerfileDir := filepath.Dir(dockerfilePath)
 
 	if err := rt.BuildImage(dockerfilePath, dockerfileDir, imageName); err != nil {
 		return fmt.Errorf("image build failed: %w", err)

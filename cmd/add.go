@@ -86,20 +86,6 @@ func runAdd(cmd *cobra.Command, args []string) error {
 	return nil
 }
 
-// getProfileOS returns the OS name from the profile's mods, or empty string if not found
-func getProfileOS(p *profile.Profile) string {
-	for _, modID := range p.Mods {
-		m, err := mod.Load(modID)
-		if err != nil {
-			continue
-		}
-		if m.Category == "os" {
-			return m.Name
-		}
-	}
-	return ""
-}
-
 // checkModOSCompatibility verifies that a mod is compatible with the given OS.
 // Returns an error if the mod requires a different OS.
 func checkModOSCompatibility(m *mod.Mod, profileOS string) error {

@@ -25,6 +25,8 @@ func init() {
 }
 
 func runStatus(cmd *cobra.Command, args []string) error {
+	_ = ensureRuntime()
+
 	cwd, err := os.Getwd()
 	if err != nil {
 		return fmt.Errorf("getting current directory: %w", err)
@@ -69,7 +71,7 @@ func buildBaseSection(globalProfile *profile.Profile) ui.StatusSection {
 	if globalProfile == nil {
 		section.Items = append(section.Items,
 			ui.StatusItem{Label: "Profile", Value: "Not configured", Status: ui.StatusWarning},
-			ui.StatusItem{Value: "Run 'glovebox init --global' to create.", Status: ui.StatusInfo},
+			ui.StatusItem{Value: "Run 'glovebox init --base' to create.", Status: ui.StatusInfo},
 		)
 		return section
 	}
@@ -77,7 +79,10 @@ func buildBaseSection(globalProfile *profile.Profile) ui.StatusSection {
 	// Image status
 	imageStatus := ui.StatusOK
 	imageNote := ""
-	if !rt.ImageExists("glovebox:base") {
+	if rt == nil {
+		imageStatus = ui.StatusWarning
+		imageNote = "Container runtime unavailable"
+	} else if !rt.ImageExists("glovebox:base") {
 		imageStatus = ui.StatusWarning
 		imageNote = "Run 'glovebox build --base' to build."
 	}
@@ -125,7 +130,10 @@ func buildProjectSection(projectProfile *profile.Profile, globalProfile *profile
 	imageName := projectProfile.ImageName()
 	imageStatus := ui.StatusOK
 	imageNote := ""
-	if !rt.ImageExists(imageName) {
+	if rt == nil {
+		imageStatus = ui.StatusWarning
+		imageNote = "Container runtime unavailable"
+	} else if !rt.ImageExists(imageName) {
 		imageStatus = ui.StatusWarning
 		imageNote = "Run 'glovebox build' to build."
 	}
@@ -177,7 +185,11 @@ func buildContainerSection(cwd string) ui.StatusSection {
 		ui.StatusItem{Label: "Container", Value: containerName},
 	)
 
-	if rt.ContainerExists(containerName) {
+	if rt == nil {
+		section.Items = append(section.Items,
+			ui.StatusItem{Label: "Status", Value: "Unknown (container runtime unavailable)", Status: ui.StatusWarning},
+		)
+	} else if rt.ContainerExists(containerName) {
 		if rt.ContainerRunning(containerName) {
 			section.Items = append(section.Items,
 				ui.StatusItem{Label: "Status", Value: "Running", Status: ui.StatusOK},

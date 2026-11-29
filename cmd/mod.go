@@ -161,7 +161,7 @@ category: %s
 # run_as_root: |
 #   apt-get update && apt-get install -y some-package
 
-# Commands to run as ubuntu user (optional)
+# Commands to run as dev user (optional)
 # run_as_user: |
 #   echo "setup complete"
 

@@ -11,7 +11,7 @@ cd ~/projects/my-app
 glovebox run
 ```
 
-You're dropped into a shell inside the container with your project at `/workspace`.
+You're dropped into a shell inside the container with your project at `/my-app`.
 
 ### Resuming Work
 
@@ -71,7 +71,7 @@ brew install httpie
 When you exit, Glovebox shows what changed:
 
 ```
-dev@glovebox /workspace (main)> exit
+dev@glovebox /my-app (main)> exit
 
   ┃ Session ended · container has uncommitted changes:
   ┃
@@ -107,7 +107,7 @@ passthrough_env:
   - ANTHROPIC_API_KEY
 ```
 
-Rebuild isn't needed—this takes effect on next `glovebox run`.
+Rebuild isn't needed—`passthrough_env` applies to newly created containers. If a container already exists for a project, run `glovebox reset` so the next `glovebox run` picks up the new environment variables.
 
 ### Use
 
@@ -119,7 +119,7 @@ glovebox run
 claude
 ```
 
-The AI assistant runs sandboxed. It can modify files in `/workspace` (your project), but cannot access your host system, SSH keys, or other projects.
+The AI assistant runs sandboxed. It can modify files in `/my-app` (your project), but cannot access your host system, SSH keys, or other projects.
 
 ## Testing Untrusted Code
 
@@ -135,7 +135,7 @@ Glovebox provides a safe environment for:
 glovebox run
 
 # Inside container
-cd /workspace
+cd /<project-name>
 npm install sketchy-package
 node -e "require('sketchy-package')"
 ```
@@ -144,11 +144,11 @@ If the package does something malicious, the damage is contained to the containe
 
 ### Clean Slate Testing
 
-For maximum isolation, erase changes after testing:
+For maximum isolation, discard changes after testing:
 
 ```bash
 exit
-# Choose [e]rase when prompted
+glovebox reset
 ```
 
 Next session starts fresh.
@@ -208,7 +208,7 @@ After `clean --all`, you'll need to `glovebox build --base` again.
 |----------|----------|
 | Daily use | `gb run` |
 | Project needs extra tools | `gb init`, `gb add <mod>`, `gb build`, `gb run` |
-| Install tool during session | Install normally, choose [y]es on exit |
-| Test untrusted code | `gb run`, test, `exit`, choose [e]rase |
+| Install tool during session | Install normally, `exit`, then `gb commit` |
+| Test untrusted code | `gb run`, test, `exit`, then `gb reset` |
 | Start fresh | `gb clean` or `gb clean --all` |
 | Quick repo exploration | `gb clone <url>` |

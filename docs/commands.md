@@ -66,7 +66,7 @@ Behavior:
 - **Subsequent runs**: Starts the existing container, preserving any changes
 - **On exit**: Shows a summary of filesystem changes (if any)
 
-The project directory is mounted at `/workspace` inside the container.
+The project directory is mounted at `/<project-name>` inside the container.
 
 ### `glovebox clone <repo>`
 

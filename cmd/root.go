@@ -9,7 +9,7 @@ import (
 )
 
 var (
-	// rt is the active container runtime, set during PersistentPreRunE.
+	// rt is the active container runtime, lazily initialized by ensureRuntime.
 	rt runtime.Runtime
 
 	// runtimeOverride is set via the --runtime flag.
@@ -25,32 +25,28 @@ development environment from modular, reusable pieces.
 
 Supports multiple container runtimes. Use --runtime to override auto-detection.`,
 	Version: Version,
-	PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
-		// Skip runtime detection for commands that don't need it
-		switch cmd.Name() {
-		case "help", "version", "init", "mod":
-			return nil
-		}
-		// Also skip if this is a child of "mod" (e.g., "mod list")
-		if cmd.Parent() != nil && cmd.Parent().Name() == "mod" {
-			return nil
-		}
+}
 
-		result, err := runtime.Detect(runtimeOverride, runtime.Stdio{
-			Stdin:  os.Stdin,
-			Stdout: os.Stdout,
-			Stderr: os.Stderr,
-		})
-		if err != nil {
-			return err
-		}
-		if result.FellBack {
-			colorYellow.Println(result.FallbackMsg)
-			fmt.Println()
-		}
-		rt = result.Runtime
+// ensureRuntime lazily detects and initializes the container runtime.
+func ensureRuntime() error {
+	if rt != nil {
 		return nil
-	},
+	}
+
+	result, err := runtime.Detect(runtimeOverride, runtime.Stdio{
+		Stdin:  os.Stdin,
+		Stdout: os.Stdout,
+		Stderr: os.Stderr,
+	})
+	if err != nil {
+		return err
+	}
+	if result.FellBack {
+		colorYellow.Println(result.FallbackMsg)
+		fmt.Println()
+	}
+	rt = result.Runtime
+	return nil
 }
 
 func init() {

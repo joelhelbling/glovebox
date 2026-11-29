@@ -164,10 +164,19 @@ func (a *AppleRuntime) StartInteractive(name string) error {
 	return a.normalizeExitError(cmd.Run())
 }
 
+// buildAttachArgs constructs the argument list for `container exec` when attaching to a running container.
+func (a *AppleRuntime) buildAttachArgs(name, shell string) []string {
+	if shell == "" {
+		shell = "/bin/sh"
+	}
+	return []string{"exec", "-it", name, shell}
+}
+
 // Attach connects to a running container. Apple Containers has no `attach`
-// command, so we use `container exec -it name /bin/sh` instead.
-func (a *AppleRuntime) Attach(name string) error {
-	cmd := exec.Command("container", "exec", "-it", name, "/bin/sh")
+// command, so we use `container exec -it <name> <shell>` instead.
+func (a *AppleRuntime) Attach(name, shell string) error {
+	args := a.buildAttachArgs(name, shell)
+	cmd := exec.Command("container", args...)
 	cmd.Stdin = a.io.Stdin
 	cmd.Stdout = a.io.Stdout
 	cmd.Stderr = a.io.Stderr

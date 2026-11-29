@@ -4,7 +4,7 @@ This guide covers installation options and getting your first Glovebox environme
 
 ## Prerequisites
 
-- Docker
+- A container runtime: [Apple Containers](https://github.com/apple/container) (macOS 26+ on Apple Silicon) or Docker
 - Go 1.25+ (only if building from source)
 
 ## Installation
@@ -68,7 +68,7 @@ cd ~/projects/my-app
 glovebox run
 ```
 
-You're now inside a Docker container with your project mounted at `/workspace`. Your shell, editor, and tools are all available.
+You're now inside a container with your project mounted at `/my-app`. Your shell, editor, and tools are all available.
 
 ### 4. Exit and Clean Up
 
@@ -78,7 +78,7 @@ When you're done, just exit the shell:
 exit
 ```
 
-Glovebox will detect any filesystem changes and ask if you want to commit them to the image. See [Architecture](architecture.md) for details on container persistence.
+Glovebox displays a summary of any filesystem changes and suggests running `glovebox commit` to persist them to the image or `glovebox reset` to discard them. See [Architecture](architecture.md) for details on container persistence.
 
 To remove all Glovebox containers and images:
 

@@ -30,6 +30,10 @@ func init() {
 }
 
 func runCommit(cmd *cobra.Command, args []string) error {
+	if err := ensureRuntime(); err != nil {
+		return err
+	}
+
 	// Get current directory
 	cwd, err := os.Getwd()
 	if err != nil {

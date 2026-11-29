@@ -26,7 +26,7 @@ type Runtime interface {
 	ContainerRunning(name string) bool
 	RunInteractive(cfg RunConfig) error
 	StartInteractive(name string) error
-	Attach(name string) error
+	Attach(name, shell string) error
 	RemoveContainer(name string) error
 	ForceRemoveContainer(name string) error
 	ListContainers(filterName string, all bool) ([]ContainerInfo, error)

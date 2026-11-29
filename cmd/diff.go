@@ -35,6 +35,10 @@ func init() {
 }
 
 func runDiff(cmd *cobra.Command, args []string) error {
+	if err := ensureRuntime(); err != nil {
+		return err
+	}
+
 	// Get current directory
 	cwd, err := os.Getwd()
 	if err != nil {
@@ -85,18 +89,10 @@ func runDiff(cmd *cobra.Command, args []string) error {
 
 	// Use the shared filterNoise function
 	allChanges := lines
+	workspacePath := "/" + filepath.Base(absPath)
 
-	meaningful := filterNoise(allChanges)
+	meaningful := filterNoise(allChanges, workspacePath)
 	noiseCount := len(allChanges) - len(meaningful)
-
-	// Count workspace changes separately
-	workspaceCount := 0
-	for _, line := range allChanges {
-		parts := strings.SplitN(line, " ", 2)
-		if len(parts) == 2 && strings.HasPrefix(parts[1], "/workspace") {
-			workspaceCount++
-		}
-	}
 
 	// Categorize meaningful changes
 	var (
@@ -163,10 +159,6 @@ func runDiff(cmd *cobra.Command, args []string) error {
 	if noiseCount > 0 {
 		colorDim.Printf("\nFiltered as noise (%d): ", noiseCount)
 		colorDim.Printf("use --raw to see all\n")
-	}
-	if workspaceCount > 0 {
-		colorDim.Printf("Workspace mount (%d): ", workspaceCount)
-		colorDim.Printf("changes are on host filesystem\n")
 	}
 
 	return nil

@@ -7,7 +7,6 @@ import (
 	"strings"
 
 	"github.com/joelhelbling/glovebox/internal/docker"
-	"github.com/joelhelbling/glovebox/internal/mod"
 	"github.com/joelhelbling/glovebox/internal/profile"
 	"github.com/joelhelbling/glovebox/internal/runtime"
 	"github.com/joelhelbling/glovebox/internal/ui"
@@ -39,6 +38,10 @@ func init() {
 }
 
 func runRun(cmd *cobra.Command, args []string) error {
+	if err := ensureRuntime(); err != nil {
+		return err
+	}
+
 	// Determine target directory
 	targetDir := "."
 	if len(args) > 0 {
@@ -88,7 +91,7 @@ func runRun(cmd *cobra.Command, args []string) error {
 	}
 
 	// Determine OS from profile
-	osName := getOSFromProfile(absPath)
+	osName := getEffectiveOS(absPath)
 
 	// Get passthrough env vars for banner (only relevant for new containers)
 	var passthroughVars []string
@@ -119,7 +122,7 @@ func runRun(cmd *cobra.Command, args []string) error {
 	if containerRunning {
 		// Container is already running - attach to it
 		colorYellow.Printf("Attaching to running container...\n")
-		return attachToContainer(containerName)
+		return attachToContainer(containerName, absPath)
 	}
 
 	if containerExists {
@@ -135,12 +138,12 @@ func runRun(cmd *cobra.Command, args []string) error {
 	}
 
 	// After container exits, check for changes and offer to commit
-	return handlePostExit(containerName, imageName)
+	return handlePostExit(containerName, imageName, workspacePath)
 }
 
 // attachToContainer attaches to a running container
-func attachToContainer(name string) error {
-	return rt.Attach(name)
+func attachToContainer(containerName, absPath string) error {
+	return rt.Attach(containerName, getEffectiveShell(absPath))
 }
 
 // startContainer starts an existing stopped container
@@ -174,7 +177,7 @@ func createAndStartContainerWithEnv(name, imageName, hostPath, workspacePath str
 }
 
 // handlePostExit shows a summary of container changes (no prompt)
-func handlePostExit(containerName, imageName string) error {
+func handlePostExit(containerName, imageName, workspacePath string) error {
 	// Get the diff
 	changes, err := getContainerDiff(containerName)
 	if err != nil {
@@ -185,7 +188,7 @@ func handlePostExit(containerName, imageName string) error {
 	}
 
 	// Filter and summarize changes
-	summary := summarizeChanges(changes)
+	summary := summarizeChanges(changes, workspacePath)
 
 	// Display the exit summary (with or without changes)
 	prompt := ui.NewPrompt()
@@ -254,9 +257,26 @@ func isNoiseFile(path string) bool {
 	return false
 }
 
+// isWorkspacePath returns true if path matches "/workspace" or any of the given workspacePaths.
+func isWorkspacePath(path string, workspacePaths []string) bool {
+	if path == "/workspace" || strings.HasPrefix(path, "/workspace/") {
+		return true
+	}
+	for _, wp := range workspacePaths {
+		wp = strings.TrimRight(wp, "/")
+		if wp == "" {
+			continue
+		}
+		if path == wp || strings.HasPrefix(path, wp+"/") {
+			return true
+		}
+	}
+	return false
+}
+
 // filterNoise takes all changes and returns only meaningful ones.
 // It automatically filters parent directories if all their descendants are noise.
-func filterNoise(changes []string) []string {
+func filterNoise(changes []string, workspacePaths ...string) []string {
 	// First pass: identify all noisy file paths
 	noisyPaths := make(map[string]bool)
 	allPaths := make(map[string]string) // path -> change type
@@ -270,7 +290,7 @@ func filterNoise(changes []string) []string {
 		path := parts[1]
 
 		// Skip workspace (on host)
-		if strings.HasPrefix(path, "/workspace") {
+		if isWorkspacePath(path, workspacePaths) {
 			continue
 		}
 
@@ -307,7 +327,7 @@ func filterNoise(changes []string) []string {
 		}
 		path := parts[1]
 
-		if strings.HasPrefix(path, "/workspace") {
+		if isWorkspacePath(path, workspacePaths) {
 			continue
 		}
 
@@ -327,9 +347,9 @@ func isNoiseChange(path string) bool {
 
 // summarizeChanges filters and summarizes container changes for display.
 // Returns nil if only noise changes were detected.
-func summarizeChanges(changes []string) []string {
+func summarizeChanges(changes []string, workspacePaths ...string) []string {
 	// Filter out noise first
-	meaningful := filterNoise(changes)
+	meaningful := filterNoise(changes, workspacePaths...)
 	if len(meaningful) == 0 {
 		return nil
 	}
@@ -430,30 +450,6 @@ func deleteContainer(containerName string) error {
 	return rt.RemoveContainer(containerName)
 }
 
-// getOSFromProfile determines the OS name from the effective profile
-func getOSFromProfile(dir string) string {
-	// Try project profile first, then global
-	p, err := profile.LoadProject(dir)
-	if err != nil || p == nil {
-		p, err = profile.LoadGlobal()
-		if err != nil || p == nil {
-			return ""
-		}
-	}
-
-	// Look for OS mod in profile
-	for _, modID := range p.Mods {
-		m, err := mod.Load(modID)
-		if err != nil {
-			continue
-		}
-		if m.Category == "os" {
-			return m.Name
-		}
-	}
-	return ""
-}
-
 // determineImage figures out which image to use for the given directory
 func determineImage(dir string) (string, error) {
 	// Check for project profile
@@ -486,7 +482,7 @@ func determineImage(dir string) (string, error) {
 		}
 
 		if globalProfile == nil {
-			return "", fmt.Errorf("no glovebox profile found.\nRun 'glovebox init --global' to create a global profile first")
+			return "", fmt.Errorf("no glovebox profile found.\nRun 'glovebox init --base' to create a global profile first")
 		}
 
 		colorYellow.Println("Base image glovebox:base not found. Building...")
