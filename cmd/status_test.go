@@ -186,7 +186,7 @@ func TestStatusContainerSectionRuntimeAndPassthroughEnv(t *testing.T) {
 		if item.Label == "Passthrough" && item.Value == "2 configured" {
 			foundPassthrough = true
 		}
-		if item.IsList && item.Value == "TEST_SET_VAR (set)" && item.Status == ui.StatusOK {
+		if item.IsList && item.Value == "TEST_SET_VAR (set on host)" && item.Status == ui.StatusOK {
 			foundSet = true
 		}
 		if item.IsList && item.Value == "TEST_UNSET_VAR (not set on host)" && item.Status == ui.StatusWarning {

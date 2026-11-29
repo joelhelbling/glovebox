@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"io"
 	"os"
 	"strings"
 	"testing"
@@ -125,5 +126,64 @@ func TestCompleteProfileMods(t *testing.T) {
 	}
 	if len(cands) != 2 || cands[0] != "os/ubuntu" || cands[1] != "ai/claude-code" {
 		t.Errorf("unexpected completion candidates: %v", cands)
+	}
+}
+
+func TestRunRemoveBaseProfileHint(t *testing.T) {
+	origRemoveBase := removeBase
+	t.Cleanup(func() { removeBase = origRemoveBase })
+
+	origWd, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("Getwd() error: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWd) })
+
+	tmpHome := t.TempDir()
+	t.Setenv("HOME", tmpHome)
+	projectDir := t.TempDir()
+	if err := os.Chdir(projectDir); err != nil {
+		t.Fatalf("Chdir() error: %v", err)
+	}
+
+	gp := profile.NewProfile()
+	gp.Mods = []string{"os/ubuntu", "shells/zsh-ubuntu"}
+	globalPath, _ := profile.GlobalPath()
+	if err := gp.SaveTo(globalPath); err != nil {
+		t.Fatalf("SaveTo(global) error: %v", err)
+	}
+
+	pp := profile.NewProfile()
+	pp.Mods = []string{"ai/claude-code"}
+	if err := pp.SaveTo(profile.ProjectPath(projectDir)); err != nil {
+		t.Fatalf("SaveTo(project) error: %v", err)
+	}
+
+	// Capture stdout while running remove for a mod that lives in the base profile
+	origStdout := os.Stdout
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe() error: %v", err)
+	}
+	os.Stdout = w
+	t.Cleanup(func() { os.Stdout = origStdout })
+
+	removeBase = false
+	runErr := runRemove(removeCmd, []string{"zsh"})
+	_ = w.Close()
+	os.Stdout = origStdout
+
+	if runErr != nil {
+		t.Fatalf("runRemove(zsh) error = %v", runErr)
+	}
+
+	outBytes, err := io.ReadAll(r)
+	if err != nil {
+		t.Fatalf("io.ReadAll() error: %v", err)
+	}
+	output := string(outBytes)
+	want := "Mod 'zsh' is not in your project profile (it is in your base profile; use 'glovebox remove --base zsh' to remove it there)."
+	if !strings.Contains(output, want) {
+		t.Errorf("expected output to contain %q, got:\n%s", want, output)
 	}
 }

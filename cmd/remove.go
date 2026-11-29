@@ -77,8 +77,22 @@ func runRemove(cmd *cobra.Command, args []string) error {
 
 	// Second pass: remove resolved mods
 	var removed []string
+	var globalProfile *profile.Profile
+	globalLoaded := false
 	for _, entry := range entries {
 		if !p.RemoveMod(entry.resolved) {
+			if !p.IsGlobal {
+				if !globalLoaded {
+					globalProfile, _ = profile.LoadGlobal()
+					globalLoaded = true
+				}
+				if globalProfile != nil {
+					if globalResolved, err := resolveModIDForRemoval(entry.requested, globalProfile); err == nil && globalProfile.HasMod(globalResolved) {
+						fmt.Printf("Mod '%s' is not in your project profile (it is in your base profile; use 'glovebox remove --base %s' to remove it there).\n", entry.requested, entry.requested)
+						continue
+					}
+				}
+			}
 			fmt.Printf("Mod '%s' is not in your profile.\n", entry.requested)
 			continue
 		}
