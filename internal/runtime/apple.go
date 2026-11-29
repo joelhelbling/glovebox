@@ -205,21 +205,15 @@ func (a *AppleRuntime) buildAttachArgs(name, workspacePath, shell string) []stri
 // Attach connects to a running container. Apple Containers has no `attach`
 // command, so we use `container exec -it [-w <workspacePath>] <name> <shell>` instead.
 func (a *AppleRuntime) Attach(name, workspacePath, shell string) error {
-	args := a.buildAttachArgs(name, workspacePath, shell)
+	resolvedShell := resolveAttachShell(shell, func(s string) bool {
+		return exec.Command("container", "exec", name, "sh", "-c", `command -v "$1" >/dev/null 2>&1`, "--", s).Run() == nil
+	})
+	args := a.buildAttachArgs(name, workspacePath, resolvedShell)
 	cmd := exec.Command("container", args...)
 	cmd.Stdin = a.io.Stdin
 	cmd.Stdout = a.io.Stdout
 	cmd.Stderr = a.io.Stderr
-	err := cmd.Run()
-	if exitErr, ok := err.(*exec.ExitError); ok && exitErr.ExitCode() == 127 && shell != "" && shell != "/bin/sh" {
-		fallbackArgs := a.buildAttachArgs(name, workspacePath, "/bin/sh")
-		fallbackCmd := exec.Command("container", fallbackArgs...)
-		fallbackCmd.Stdin = a.io.Stdin
-		fallbackCmd.Stdout = a.io.Stdout
-		fallbackCmd.Stderr = a.io.Stderr
-		return a.normalizeExitError(fallbackCmd.Run())
-	}
-	return a.normalizeExitError(err)
+	return a.normalizeExitError(cmd.Run())
 }
 
 func (a *AppleRuntime) RemoveContainer(name string) error {

@@ -3,10 +3,10 @@ package cmd
 import (
 	"errors"
 	"path/filepath"
-	"strings"
 	"testing"
 
 	"github.com/joelhelbling/glovebox/internal/profile"
+	"github.com/joelhelbling/glovebox/internal/runtime"
 	"github.com/joelhelbling/glovebox/internal/ui"
 )
 
@@ -85,7 +85,7 @@ func TestRunStatusInvalidRuntimeOverrideFailsFast(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error for unknown runtime override")
 	}
-	if !strings.Contains(err.Error(), "unknown runtime") {
-		t.Errorf("expected unknown runtime error, got: %v", err)
+	if !errors.Is(err, runtime.ErrUnknownRuntime) {
+		t.Errorf("expected errors.Is(err, runtime.ErrUnknownRuntime), got: %v", err)
 	}
 }

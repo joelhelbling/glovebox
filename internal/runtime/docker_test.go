@@ -105,6 +105,59 @@ func TestDockerRuntime_buildAttachArgs(t *testing.T) {
 	})
 }
 
+func TestResolveAttachShell(t *testing.T) {
+	t.Run("empty shell returns /bin/sh without calling probe", func(t *testing.T) {
+		called := false
+		got := resolveAttachShell("", func(string) bool {
+			called = true
+			return true
+		})
+		if got != "/bin/sh" {
+			t.Errorf("expected '/bin/sh', got %q", got)
+		}
+		if called {
+			t.Error("expected probe not to be called for empty shell")
+		}
+	})
+
+	t.Run("/bin/sh returns /bin/sh without calling probe", func(t *testing.T) {
+		called := false
+		got := resolveAttachShell("/bin/sh", func(string) bool {
+			called = true
+			return false
+		})
+		if got != "/bin/sh" {
+			t.Errorf("expected '/bin/sh', got %q", got)
+		}
+		if called {
+			t.Error("expected probe not to be called for /bin/sh")
+		}
+	})
+
+	t.Run("existing custom shell returns custom shell", func(t *testing.T) {
+		var probed string
+		got := resolveAttachShell("/usr/bin/zsh", func(s string) bool {
+			probed = s
+			return true
+		})
+		if got != "/usr/bin/zsh" {
+			t.Errorf("expected '/usr/bin/zsh', got %q", got)
+		}
+		if probed != "/usr/bin/zsh" {
+			t.Errorf("expected probe to receive '/usr/bin/zsh', got %q", probed)
+		}
+	})
+
+	t.Run("missing custom shell falls back to /bin/sh", func(t *testing.T) {
+		got := resolveAttachShell("/usr/bin/fish", func(string) bool {
+			return false
+		})
+		if got != "/bin/sh" {
+			t.Errorf("expected '/bin/sh', got %q", got)
+		}
+	})
+}
+
 func TestDockerRuntime_Capabilities(t *testing.T) {
 	rt := NewDocker(Stdio{})
 	caps := rt.Capabilities()
