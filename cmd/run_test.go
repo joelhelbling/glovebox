@@ -85,7 +85,7 @@ func TestShellStartupNoiseFiltering(t *testing.T) {
 			},
 		},
 		{
-			name:      "fish alpine 3.x no-op session",
+			name:      "fish alpine 3.x startup dirs and history (excluding config.fish)",
 			workspace: "/demo-proj",
 			changes: []string{
 				"C /tmp",
@@ -98,7 +98,6 @@ func TestShellStartupNoiseFiltering(t *testing.T) {
 				"A /home/dev/.config/fish/functions",
 				"A /home/dev/.config/fish/completions",
 				"A /home/dev/.config/fish/conf.d",
-				"A /home/dev/.config/fish/config.fish",
 				"A /home/dev/.config/fish/fish_variables",
 				"C /home/dev/.local",
 				"A /home/dev/.local/share",
@@ -263,6 +262,142 @@ func TestRealChangesStillReportedAlongsideShellNoise(t *testing.T) {
 		}
 		if len(stub.removed) != 1 || len(stub.runCalls) != 1 {
 			t.Errorf("expected remove + recreate, removed=%v runs=%d", stub.removed, len(stub.runCalls))
+		}
+	})
+
+	t.Run("edited or added config.fish is never treated as noise", func(t *testing.T) {
+		for _, changeType := range []string{"A", "C"} {
+			changes := []string{
+				"A /demo-proj",
+				"C /home",
+				"C /home/dev",
+				"C /home/dev/.config",
+				"C /home/dev/.config/fish",
+				changeType + " /home/dev/.config/fish/config.fish",
+				"A /home/dev/.local/share/fish/fish_history",
+			}
+			got := filterNoise(changes, "/demo-proj")
+			if len(got) == 0 {
+				t.Fatalf("changeType %s: expected config.fish change to be preserved, got empty", changeType)
+			}
+			found := false
+			for _, c := range got {
+				if c == changeType+" /home/dev/.config/fish/config.fish" {
+					found = true
+				}
+			}
+			if !found {
+				t.Errorf("changeType %s: config.fish missing from filterNoise result: %v", changeType, got)
+			}
+			if summary := summarizeChanges(changes, "/demo-proj"); len(summary) == 0 {
+				t.Errorf("changeType %s: expected non-empty summarizeChanges for config.fish", changeType)
+			}
+		}
+	})
+
+	t.Run("file under ~/.local/share/fish/vendor_completions.d is still reported", func(t *testing.T) {
+		changes := []string{
+			"A /demo-proj",
+			"C /home",
+			"C /home/dev",
+			"C /home/dev/.local",
+			"A /home/dev/.local/share",
+			"A /home/dev/.local/share/fish",
+			"A /home/dev/.local/share/fish/fish_history",
+			"A /home/dev/.local/share/fish/vendor_completions.d",
+			"A /home/dev/.local/share/fish/vendor_completions.d/uv.fish",
+		}
+		got := filterNoise(changes, "/demo-proj")
+		found := false
+		for _, c := range got {
+			if c == "A /home/dev/.local/share/fish/vendor_completions.d/uv.fish" {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("expected vendor_completions.d/uv.fish to be preserved, got %v", got)
+		}
+	})
+
+	t.Run("matching fish paths outside home directories are never filtered", func(t *testing.T) {
+		changes := []string{
+			"A /demo-proj",
+			"A /srv/dotfiles",
+			"A /srv/dotfiles/.config",
+			"A /srv/dotfiles/.config/fish",
+			"A /srv/dotfiles/.config/fish/config.fish",
+			"A /srv/dotfiles/.config/fish/functions",
+			"A /opt/x/.local/share/fish",
+		}
+		got := filterNoise(changes, "/demo-proj")
+		want := []string{
+			"A /srv/dotfiles",
+			"A /srv/dotfiles/.config",
+			"A /srv/dotfiles/.config/fish",
+			"A /srv/dotfiles/.config/fish/config.fish",
+			"A /srv/dotfiles/.config/fish/functions",
+			"A /opt/x/.local/share/fish",
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("filterNoise() = %v, want %v", got, want)
+		}
+	})
+
+	t.Run("deleted home fish directory and modified fish_variables are still reported", func(t *testing.T) {
+		changes := []string{
+			"A /demo-proj",
+			"C /home",
+			"C /home/dev",
+			"C /home/dev/.config",
+			"C /home/dev/.config/fish",
+			"D /home/dev/.config/fish/functions",
+			"C /home/dev/.config/fish/fish_variables",
+		}
+		got := filterNoise(changes, "/demo-proj")
+		var sawDeletedDir, sawModifiedVars bool
+		for _, c := range got {
+			if c == "D /home/dev/.config/fish/functions" {
+				sawDeletedDir = true
+			}
+			if c == "C /home/dev/.config/fish/fish_variables" {
+				sawModifiedVars = true
+			}
+		}
+		if !sawDeletedDir {
+			t.Errorf("expected deleted functions dir to be preserved, got %v", got)
+		}
+		if !sawModifiedVars {
+			t.Errorf("expected modified fish_variables to be preserved, got %v", got)
+		}
+	})
+
+	t.Run("user-created directory whose only child is noisy is not collapsed", func(t *testing.T) {
+		changes := []string{
+			"A /demo-proj",
+			"C /home",
+			"C /home/dev",
+			"A /home/dev/notes",
+			"A /home/dev/notes/.todo.swp",
+		}
+		got := filterNoise(changes, "/demo-proj")
+		want := []string{"A /home/dev/notes"}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("filterNoise() = %v, want %v", got, want)
+		}
+	})
+
+	t.Run("deleted dotfile is reported in summarizeChanges", func(t *testing.T) {
+		changes := []string{
+			"A /demo-proj",
+			"C /home",
+			"C /home/dev",
+			"A /home/dev/.bash_history",
+			"D /home/dev/.bashrc",
+		}
+		summary := summarizeChanges(changes, "/demo-proj")
+		want := []string{"deleted .bashrc"}
+		if !reflect.DeepEqual(summary, want) {
+			t.Errorf("summarizeChanges() = %v, want %v", summary, want)
 		}
 	})
 }
