@@ -625,6 +625,15 @@ func determineImage(dir string) (string, string, error) {
 			return "", "", fmt.Errorf("checking project image %s: %w", imageName, err)
 		}
 
+		// Ensure base image / global profile exists before building project image
+		if _, baseErr := rt.GetImageDigest("glovebox:base"); errors.Is(baseErr, runtime.ErrImageNotFound) {
+			if err := ensureGlobalProfileHandoff(); err != nil {
+				return "", "", err
+			}
+		} else if baseErr != nil {
+			return "", "", fmt.Errorf("checking base image glovebox:base: %w", baseErr)
+		}
+
 		colorYellow.Printf("Project image %s not found. Building...\n\n", imageName)
 		if err := buildProjectImage(projectProfile); err != nil {
 			return "", "", fmt.Errorf("building project image: %w", err)
@@ -644,43 +653,8 @@ func determineImage(dir string) (string, string, error) {
 		return "", "", fmt.Errorf("checking base image glovebox:base: %w", err)
 	}
 
-	// Check if global profile exists
-	globalProfile, err := profile.LoadGlobal()
-	if err != nil {
-		return "", "", fmt.Errorf("checking global profile: %w", err)
-	}
-
-	if globalProfile == nil {
-		reader := bufio.NewReader(promptReader)
-		fmt.Println("No glovebox base profile found.")
-		fmt.Print("Run 'glovebox init --base' now to set up your base environment? [Y/n]: ")
-
-		line, readErr := reader.ReadString('\n')
-		answer := strings.TrimSpace(strings.ToLower(line))
-		if (readErr != nil && answer == "") || (answer != "" && answer != "y" && answer != "yes") {
-			return "", "", fmt.Errorf("no glovebox profile found.\nRun 'glovebox init --base' to create a global profile first")
-		}
-
-		if err := runInteractiveBaseInit(reader); err != nil {
-			return "", "", err
-		}
-
-		globalProfile, err = profile.LoadGlobal()
-		if err != nil {
-			return "", "", fmt.Errorf("checking global profile: %w", err)
-		}
-		if globalProfile == nil {
-			return "", "", ErrAborted
-		}
-
-		// Re-check whether the base image was already built during offerPostInitOptions
-		imgDigest, err = rt.GetImageDigest("glovebox:base")
-		if err == nil {
-			return "glovebox:base", imgDigest, nil
-		}
-		if !errors.Is(err, runtime.ErrImageNotFound) {
-			return "", "", fmt.Errorf("checking base image glovebox:base: %w", err)
-		}
+	if err := ensureGlobalProfileHandoff(); err != nil {
+		return "", "", err
 	}
 
 	colorYellow.Println("Base image glovebox:base not found. Building...")
@@ -691,4 +665,40 @@ func determineImage(dir string) (string, string, error) {
 
 	imgDigest, _ = rt.GetImageDigest("glovebox:base")
 	return "glovebox:base", imgDigest, nil
+}
+
+// ensureGlobalProfileHandoff ensures ~/.glovebox/profile.yaml exists before building
+// glovebox:base, prompting the user to run 'glovebox init --base' if it is missing.
+func ensureGlobalProfileHandoff() error {
+	globalProfile, err := profile.LoadGlobal()
+	if err != nil {
+		return fmt.Errorf("checking global profile: %w", err)
+	}
+	if globalProfile != nil {
+		return nil
+	}
+
+	reader := bufio.NewReader(promptReader)
+	fmt.Println("No glovebox base profile found.")
+	fmt.Print("Run 'glovebox init --base' now to set up your base environment? [Y/n]: ")
+
+	line, readErr := reader.ReadString('\n')
+	answer := strings.TrimSpace(strings.ToLower(line))
+	if (readErr != nil && answer == "") || (answer != "" && answer != "y" && answer != "yes") {
+		return fmt.Errorf("no glovebox profile found.\nRun 'glovebox init --base' to create a global profile first")
+	}
+
+	if err := runInteractiveBaseInit(reader); err != nil {
+		return err
+	}
+
+	globalProfile, err = profile.LoadGlobal()
+	if err != nil {
+		return fmt.Errorf("checking global profile: %w", err)
+	}
+	if globalProfile == nil {
+		return ErrAborted
+	}
+
+	return nil
 }

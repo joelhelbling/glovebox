@@ -448,6 +448,121 @@ func TestInitYesOverwritesExistingProfile(t *testing.T) {
 			t.Errorf("pp.Mods = %v, want %v", pp.Mods, want)
 		}
 	})
+
+	t.Run("project init with --preset filters out mods already in base profile", func(t *testing.T) {
+		resetInitGlobals(t)
+		t.Setenv("HOME", t.TempDir())
+
+		globalPath, _ := profile.GlobalPath()
+		gp := profile.NewProfile()
+		gp.Mods = []string{"os/ubuntu", "shells/zsh-ubuntu", "editors/neovim-ubuntu", "tools/mise"}
+		if err := gp.SaveTo(globalPath); err != nil {
+			t.Fatal(err)
+		}
+
+		projDir := t.TempDir()
+		origWD, err := os.Getwd()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chdir(projDir); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+		initBase = false
+		initPreset = "ai"
+		promptReader = strings.NewReader("")
+
+		if err := runInit(nil, nil); err != nil {
+			t.Fatalf("runInit() error: %v", err)
+		}
+
+		pp, err := profile.LoadProject(projDir)
+		if err != nil || pp == nil {
+			t.Fatalf("LoadProject() = (%v, %v)", pp, err)
+		}
+		want := []string{"ai/claude-code"}
+		if !reflect.DeepEqual(pp.Mods, want) {
+			t.Errorf("pp.Mods = %v, want %v", pp.Mods, want)
+		}
+	})
+
+	t.Run("project init with --preset and --mods succeeds when all preset mods are in base", func(t *testing.T) {
+		resetInitGlobals(t)
+		t.Setenv("HOME", t.TempDir())
+
+		globalPath, _ := profile.GlobalPath()
+		gp := profile.NewProfile()
+		gp.Mods = []string{"os/ubuntu", "shells/zsh-ubuntu", "editors/neovim-ubuntu", "tools/mise"}
+		if err := gp.SaveTo(globalPath); err != nil {
+			t.Fatal(err)
+		}
+
+		projDir := t.TempDir()
+		origWD, err := os.Getwd()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chdir(projDir); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+		initBase = false
+		initPreset = "standard"
+		initMods = []string{"tmux"}
+		promptReader = strings.NewReader("")
+
+		if err := runInit(nil, nil); err != nil {
+			t.Fatalf("runInit() error: %v", err)
+		}
+
+		pp, err := profile.LoadProject(projDir)
+		if err != nil || pp == nil {
+			t.Fatalf("LoadProject() = (%v, %v)", pp, err)
+		}
+		want := []string{"tools/tmux-ubuntu"}
+		if !reflect.DeepEqual(pp.Mods, want) {
+			t.Errorf("pp.Mods = %v, want %v", pp.Mods, want)
+		}
+	})
+
+	t.Run("project init with --preset errors when all preset mods are already in base and no --mods added", func(t *testing.T) {
+		resetInitGlobals(t)
+		t.Setenv("HOME", t.TempDir())
+
+		globalPath, _ := profile.GlobalPath()
+		gp := profile.NewProfile()
+		gp.Mods = []string{"os/ubuntu", "shells/zsh-ubuntu", "editors/neovim-ubuntu", "tools/mise"}
+		if err := gp.SaveTo(globalPath); err != nil {
+			t.Fatal(err)
+		}
+
+		projDir := t.TempDir()
+		origWD, err := os.Getwd()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chdir(projDir); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+		initBase = false
+		initPreset = "standard"
+		promptReader = strings.NewReader("")
+
+		err = runInit(nil, nil)
+		if err == nil || !strings.Contains(err.Error(), "already in your base profile") {
+			t.Fatalf("expected error when all preset mods are in base, got %v", err)
+		}
+
+		pp, _ := profile.LoadProject(projDir)
+		if pp != nil {
+			t.Errorf("expected no empty project profile to be created, got %+v", pp)
+		}
+	})
 }
 
 func TestFormatInitModDescription(t *testing.T) {

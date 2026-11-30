@@ -345,7 +345,7 @@ func TestDetermineImageFirstRunHandoff(t *testing.T) {
 		}
 	})
 
-	t.Run("accepting runs base init and builds base image", func(t *testing.T) {
+	t.Run("accepting runs base init and builds base image once", func(t *testing.T) {
 		for _, acceptLine := range []string{"y\n", "\n"} {
 			resetRunGlobals(t)
 			resetInitGlobals(t)
@@ -361,8 +361,9 @@ func TestDetermineImageFirstRunHandoff(t *testing.T) {
 			rt = stub
 
 			// Answer handoff prompt, then select OS 1 (ubuntu), shell 1 (bash),
-			// skip remaining categories (editors, tools, languages, ai), then option 4 (Done)
-			promptReader = strings.NewReader(acceptLine + "1\n1\nnone\nnone\nnone\nnone\n4\n")
+			// skip remaining categories (editors, tools, languages, ai).
+			// No post-init menu input is needed because the handoff skips offerPostInitOptions.
+			promptReader = strings.NewReader(acceptLine + "1\n1\nnone\nnone\nnone\nnone\n")
 
 			imgName, imgDigest, err := determineImage(projectDir)
 			if err != nil {
@@ -386,6 +387,89 @@ func TestDetermineImageFirstRunHandoff(t *testing.T) {
 			if len(stub.buildCalls) != 1 || stub.buildCalls[0] != "glovebox:base" {
 				t.Errorf("accept %q: buildCalls = %v, want [glovebox:base]", acceptLine, stub.buildCalls)
 			}
+		}
+	})
+
+	t.Run("accepting calls BuildImage at most once even when build fails", func(t *testing.T) {
+		resetRunGlobals(t)
+		resetInitGlobals(t)
+		t.Setenv("HOME", t.TempDir())
+		projectDir := t.TempDir()
+
+		buildFailure := errors.New("docker build failed")
+		stub := &stubRuntime{
+			id:           "docker",
+			name:         "Docker",
+			imageDigests: map[string]string{}, // empty -> ErrImageNotFound
+			buildErr:     buildFailure,
+		}
+		rt = stub
+
+		// Include a trailing "1\n" that would trigger option 1 in offerPostInitOptions if it were shown
+		promptReader = strings.NewReader("y\n1\n1\nnone\nnone\nnone\nnone\n1\n")
+
+		_, _, err := determineImage(projectDir)
+		if !errors.Is(err, buildFailure) {
+			t.Fatalf("expected build failure error, got %v", err)
+		}
+		if len(stub.buildCalls) != 1 || stub.buildCalls[0] != "glovebox:base" {
+			t.Errorf("expected BuildImage to be called exactly once for glovebox:base, got %v", stub.buildCalls)
+		}
+		gp, loadErr := profile.LoadGlobal()
+		if loadErr != nil || gp == nil {
+			t.Fatalf("expected global profile to be saved before build failure, got (%v, %v)", gp, loadErr)
+		}
+	})
+
+	t.Run("project profile without base profile triggers handoff before building", func(t *testing.T) {
+		// Decline -> error, no builds
+		resetRunGlobals(t)
+		resetInitGlobals(t)
+		t.Setenv("HOME", t.TempDir())
+		projectDir := filepath.Join(t.TempDir(), "proj-handoff")
+		if err := os.MkdirAll(projectDir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		pp := profile.NewProfile()
+		pp.Mods = []string{"tools/tmux-ubuntu"}
+		if err := pp.SaveTo(profile.ProjectPath(projectDir)); err != nil {
+			t.Fatal(err)
+		}
+
+		stub := &stubRuntime{
+			id:           "docker",
+			name:         "Docker",
+			imageDigests: map[string]string{},
+		}
+		rt = stub
+		promptReader = strings.NewReader("n\n")
+
+		_, _, err := determineImage(projectDir)
+		if err == nil || !strings.Contains(err.Error(), "no glovebox profile found") {
+			t.Fatalf("expected 'no glovebox profile found' error on decline, got %v", err)
+		}
+		if len(stub.buildCalls) != 0 {
+			t.Errorf("expected 0 build calls on decline, got %v", stub.buildCalls)
+		}
+
+		// Accept -> creates base profile, builds glovebox:base once and project image once
+		projImg := pp.ImageName()
+		stub.afterBuildDigest = map[string]string{
+			"glovebox:base": "sha256:base-built",
+			projImg:         "sha256:proj-built",
+		}
+		promptReader = strings.NewReader("y\n1\n1\nnone\nnone\nnone\nnone\n")
+
+		imgName, imgDigest, err := determineImage(projectDir)
+		if err != nil {
+			t.Fatalf("determineImage() error: %v", err)
+		}
+		if imgName != projImg || imgDigest != "sha256:proj-built" {
+			t.Errorf("got (%q, %q), want (%q, sha256:proj-built)", imgName, imgDigest, projImg)
+		}
+		wantCalls := []string{"glovebox:base", projImg}
+		if !reflect.DeepEqual(stub.buildCalls, wantCalls) {
+			t.Errorf("buildCalls = %v, want %v", stub.buildCalls, wantCalls)
 		}
 	})
 }
