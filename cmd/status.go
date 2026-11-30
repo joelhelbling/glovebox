@@ -259,16 +259,14 @@ func buildContainerSection(cwd string, rtErr error) ui.StatusSection {
 					ui.StatusItem{Label: "Status", Value: "Stopped (will resume on next run)", Status: ui.StatusOK},
 				)
 				// Check for uncommitted changes (only if runtime supports diff)
-				caps := rt.Capabilities()
-				if caps.SupportsDiff {
-					changes, err := getContainerChanges(containerName)
-					if err == nil {
-						summary := summarizeChanges(changes, "/"+dirName)
-						if len(summary) > 0 {
-							section.Items = append(section.Items,
-								ui.StatusItem{Label: "Changes", Value: fmt.Sprintf("%d uncommitted", len(summary)), Status: ui.StatusWarning},
-							)
-						}
+				changes, err := getContainerDiff(containerName)
+				if err == nil {
+					workspacePath := "/" + dirName
+					if len(summarizeChanges(changes, workspacePath)) > 0 {
+						filtered := filterNoise(changes, workspacePath)
+						section.Items = append(section.Items,
+							ui.StatusItem{Label: "Changes", Value: fmt.Sprintf("%d uncommitted", len(filtered)), Status: ui.StatusWarning},
+						)
 					}
 				}
 			}
@@ -415,16 +413,4 @@ func firstLine(s string) string {
 		return s[:idx]
 	}
 	return s
-}
-
-func getContainerChanges(name string) ([]string, error) {
-	diffs, err := rt.Diff(name)
-	if err != nil {
-		return nil, err
-	}
-	var changes []string
-	for _, d := range diffs {
-		changes = append(changes, fmt.Sprintf("%s %s", d.ChangeType, d.Path))
-	}
-	return changes, nil
 }

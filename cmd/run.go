@@ -380,12 +380,11 @@ var noisePatterns = []string{
 	// Shell history and startup state files
 	".bash_history",
 	".zsh_history",
+	".local/share/fish/fish_history",
 	".zsh_sessions",
 	".zcompdump",
 	".zcompcache",
 	".history",
-	"/.local/share/fish/",
-	"/.config/fish/fish_variables",
 	// Cache directories
 	"/.cache/",
 	"/.cache",
@@ -409,14 +408,45 @@ var noisePatterns = []string{
 	"/.local/share/recently-used",
 }
 
-// noiseExactSuffixes matches exact directory or file paths written on shell startup
-// without swallowing user files created inside those directories.
-var noiseExactSuffixes = []string{
-	"/.local/share/fish",
-	"/.config/fish/functions",
-	"/.config/fish/completions",
-	"/.config/fish/conf.d",
-	"/.config/fish/config.fish",
+// homeNoiseAddedPaths are exact paths under a user's home directory (/home/dev/ or /root/)
+// that shells auto-create on first startup. They are filtered only when added ("A") so
+// modifications ("C"), deletions ("D"), and matching paths outside home directories
+// (e.g. /srv/dotfiles/.config/fish/...) are still reported.
+//
+// Deliberate trade-off:
+//   - ~/.config/fish/config.fish is NOT listed here because user edits to config.fish must
+//     never be silently discarded by `run --fresh` (so fish 3.x on Alpine reports its
+//     auto-created config.fish once on first run).
+//   - ~/.config/fish/fish_variables is filtered only on "A" (first-run creation by fish 3.x);
+//     edits to a committed fish_variables ("C") are still reported, while first-session
+//     `set -U` / `fish_add_path` before committing is a known pattern-based trade-off.
+var homeNoiseAddedPaths = map[string]bool{
+	"/home/dev/.local/share/fish":           true,
+	"/root/.local/share/fish":               true,
+	"/home/dev/.config/fish/functions":      true,
+	"/root/.config/fish/functions":          true,
+	"/home/dev/.config/fish/completions":    true,
+	"/root/.config/fish/completions":        true,
+	"/home/dev/.config/fish/conf.d":         true,
+	"/root/.config/fish/conf.d":             true,
+	"/home/dev/.config/fish/fish_variables": true,
+	"/root/.config/fish/fish_variables":     true,
+}
+
+// homeNoiseAddedParentDirs are standard XDG/shell parent directories under home that may
+// be newly added ("A") solely to hold shell startup files (e.g. ~/.local/share created
+// for ~/.local/share/fish/fish_history). They are collapsed only when every recorded
+// descendant beneath them is noisy; arbitrary user directories (e.g. /home/dev/notes)
+// are never collapsed.
+var homeNoiseAddedParentDirs = map[string]bool{
+	"/home/dev/.local":       true,
+	"/home/dev/.local/share": true,
+	"/home/dev/.config":      true,
+	"/home/dev/.config/fish": true,
+	"/root/.local":           true,
+	"/root/.local/share":     true,
+	"/root/.config":          true,
+	"/root/.config/fish":     true,
 }
 
 // isNoiseFile returns true if a path is a noisy file (not considering parent dirs)
@@ -426,12 +456,15 @@ func isNoiseFile(path string) bool {
 			return true
 		}
 	}
-	for _, suffix := range noiseExactSuffixes {
-		if strings.HasSuffix(path, suffix) {
-			return true
-		}
-	}
 	return false
+}
+
+// isNoiseEntry returns true if a diff entry (changeType + path) is shell/system noise.
+func isNoiseEntry(changeType, path string) bool {
+	if changeType == "A" && homeNoiseAddedPaths[path] {
+		return true
+	}
+	return isNoiseFile(path)
 }
 
 // isWorkspacePath returns true if path matches "/workspace" or workspacePath.
@@ -468,7 +501,7 @@ func filterNoise(changes []string, workspacePath string) []string {
 
 		allPaths[path] = changeType
 
-		if isNoiseFile(path) {
+		if isNoiseEntry(changeType, path) {
 			noisyPaths[path] = true
 		}
 	}
@@ -476,8 +509,9 @@ func filterNoise(changes []string, workspacePath string) []string {
 	// Second pass: mark parent directories of noisy files as noisy too.
 	// - "C" (changed) ancestor dirs are marked noisy because Docker marks parent dirs
 	//   changed whenever a child is written.
-	// - "A" (added) ancestor dirs are marked noisy only when every recorded descendant
-	//   under them is noisy (e.g., ~/.local/share created solely for fish_history).
+	// - "A" (added) ancestor dirs are marked noisy ONLY for known home XDG/shell parent
+	//   directories (homeNoiseAddedParentDirs) when every recorded descendant beneath
+	//   them is noisy (e.g. ~/.local/share created solely for fish_history).
 	addedAncestors := make(map[string]bool)
 	for noisyPath := range noisyPaths {
 		parts := strings.Split(noisyPath, "/")
@@ -492,7 +526,7 @@ func filterNoise(changes []string, workspacePath string) []string {
 			}
 			if changeType == "C" {
 				noisyPaths[parentPath] = true
-			} else if changeType == "A" {
+			} else if changeType == "A" && homeNoiseAddedParentDirs[parentPath] {
 				addedAncestors[parentPath] = true
 			}
 		}
@@ -589,6 +623,8 @@ func summarizeChanges(changes []string, workspacePath string) []string {
 					configFiles = append(configFiles, "added "+filename)
 				} else if changeType == "C" {
 					configFiles = append(configFiles, "modified "+filename)
+				} else if changeType == "D" {
+					configFiles = append(configFiles, "deleted "+filename)
 				}
 			}
 		default:

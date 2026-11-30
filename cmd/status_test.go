@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -677,105 +678,160 @@ func TestStatusDockerfileDriftStates(t *testing.T) {
 
 func TestStatusContainerChangesFilteringAndAgreement(t *testing.T) {
 	origRT := rt
-	t.Cleanup(func() { rt = origRT })
+	origReader := promptReader
+	t.Cleanup(func() {
+		rt = origRT
+		promptReader = origReader
+	})
 
-	t.Run("stopped container with only shell startup noise shows no Changes item", func(t *testing.T) {
-		tmpHome := t.TempDir()
-		t.Setenv("HOME", tmpHome)
-		projectDir := filepath.Join(t.TempDir(), "my-app")
-		if err := os.MkdirAll(projectDir, 0755); err != nil {
-			t.Fatal(err)
+	toRawLines := func(diffs []runtime.FileDiff) []string {
+		lines := make([]string, 0, len(diffs))
+		for _, d := range diffs {
+			lines = append(lines, fmt.Sprintf("%s %s", d.ChangeType, d.Path))
 		}
-		cName := docker.ContainerName(projectDir)
+		return lines
+	}
 
-		rt = &stubRuntime{
-			id:   "docker",
-			name: "Docker",
-			caps: runtime.Capabilities{SupportsDiff: true, SupportsCommit: true},
-			imageDigests: map[string]string{
-				"glovebox:base": "sha256:base",
+	cases := []struct {
+		name       string
+		diffs      []runtime.FileDiff
+		wantChange bool
+	}{
+		{
+			name: "noise-only shell startup diff agrees across status, run, and --fresh",
+			diffs: []runtime.FileDiff{
+				{ChangeType: "A", Path: "/my-app"},
+				{ChangeType: "C", Path: "/home"},
+				{ChangeType: "C", Path: "/home/dev"},
+				{ChangeType: "A", Path: "/home/dev/.bash_history"},
+				{ChangeType: "A", Path: "/home/dev/.zcompdump"},
+				{ChangeType: "A", Path: "/home/dev/.cache"},
+				{ChangeType: "A", Path: "/home/dev/.cache/fish"},
+				{ChangeType: "A", Path: "/home/dev/.cache/fish/generated_completions"},
+				{ChangeType: "C", Path: "/home/dev/.local"},
+				{ChangeType: "A", Path: "/home/dev/.local/share"},
+				{ChangeType: "A", Path: "/home/dev/.local/share/fish"},
+				{ChangeType: "A", Path: "/home/dev/.local/share/fish/fish_history"},
 			},
-			containerStates: map[string]*runtime.ContainerState{
-				cName: {Exists: true, Running: false, ImageDigest: "sha256:base"},
+			wantChange: false,
+		},
+		{
+			name: "realistic /etc edit reports filtered diff count and agrees with run and --fresh",
+			diffs: []runtime.FileDiff{
+				{ChangeType: "A", Path: "/my-app"},
+				{ChangeType: "C", Path: "/home"},
+				{ChangeType: "C", Path: "/home/dev"},
+				{ChangeType: "A", Path: "/home/dev/.bash_history"},
+				{ChangeType: "C", Path: "/etc"},
+				{ChangeType: "A", Path: "/etc/custom.conf"},
 			},
-			diffs: map[string][]runtime.FileDiff{
-				cName: {
-					{ChangeType: "A", Path: "/my-app"},
-					{ChangeType: "C", Path: "/home"},
-					{ChangeType: "C", Path: "/home/dev"},
-					{ChangeType: "A", Path: "/home/dev/.bash_history"},
-					{ChangeType: "A", Path: "/home/dev/.zcompdump"},
-					{ChangeType: "A", Path: "/home/dev/.cache"},
-					{ChangeType: "A", Path: "/home/dev/.cache/fish"},
-					{ChangeType: "A", Path: "/home/dev/.cache/fish/generated_completions"},
-					{ChangeType: "C", Path: "/home/dev/.local"},
-					{ChangeType: "A", Path: "/home/dev/.local/share"},
-					{ChangeType: "A", Path: "/home/dev/.local/share/fish"},
-					{ChangeType: "A", Path: "/home/dev/.local/share/fish/fish_history"},
+			wantChange: true,
+		},
+		{
+			name: "realistic apt install (9 meaningful lines > 3 summary display cap) reports filtered count not display line count",
+			diffs: []runtime.FileDiff{
+				{ChangeType: "A", Path: "/my-app"},
+				{ChangeType: "C", Path: "/var"},
+				{ChangeType: "C", Path: "/var/lib"},
+				{ChangeType: "C", Path: "/var/lib/dpkg"},
+				{ChangeType: "C", Path: "/var/lib/dpkg/status"},
+				{ChangeType: "C", Path: "/usr"},
+				{ChangeType: "C", Path: "/usr/bin"},
+				{ChangeType: "A", Path: "/usr/bin/jq"},
+				{ChangeType: "C", Path: "/usr/lib"},
+				{ChangeType: "A", Path: "/usr/lib/libjq.so.1"},
+				{ChangeType: "A", Path: "/usr/lib/libonig.so.5"},
+				{ChangeType: "C", Path: "/usr/share"},
+				{ChangeType: "A", Path: "/usr/share/doc/jq"},
+				{ChangeType: "A", Path: "/usr/share/man/man1/jq.1.gz"},
+			},
+			wantChange: true,
+		},
+		{
+			name: "deleted dotfile agrees across status, run, and --fresh",
+			diffs: []runtime.FileDiff{
+				{ChangeType: "A", Path: "/my-app"},
+				{ChangeType: "C", Path: "/home"},
+				{ChangeType: "C", Path: "/home/dev"},
+				{ChangeType: "A", Path: "/home/dev/.bash_history"},
+				{ChangeType: "D", Path: "/home/dev/.bashrc"},
+			},
+			wantChange: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tmpHome := t.TempDir()
+			t.Setenv("HOME", tmpHome)
+			projectDir := filepath.Join(t.TempDir(), "my-app")
+			if err := os.MkdirAll(projectDir, 0755); err != nil {
+				t.Fatal(err)
+			}
+			cName := docker.ContainerName(projectDir)
+			wsPath := "/my-app"
+
+			rt = &stubRuntime{
+				id:   "docker",
+				name: "Docker",
+				caps: runtime.Capabilities{SupportsDiff: true, SupportsCommit: true},
+				imageDigests: map[string]string{
+					"glovebox:base": "sha256:base",
 				},
-			},
-		}
-
-		sec := buildContainerSection(projectDir, nil)
-		for _, item := range sec.Items {
-			if item.Label == "Changes" {
-				t.Errorf("expected no Changes item for noise-only container, got: %+v", item)
+				containerStates: map[string]*runtime.ContainerState{
+					cName: {Exists: true, Running: false, ImageDigest: "sha256:base"},
+				},
+				diffs: map[string][]runtime.FileDiff{
+					cName: tc.diffs,
+				},
 			}
-		}
-	})
 
-	t.Run("stopped container with real changes shows filtered summary count matching summarizeChanges", func(t *testing.T) {
-		tmpHome := t.TempDir()
-		t.Setenv("HOME", tmpHome)
-		projectDir := filepath.Join(t.TempDir(), "my-app")
-		if err := os.MkdirAll(projectDir, 0755); err != nil {
-			t.Fatal(err)
-		}
-		cName := docker.ContainerName(projectDir)
+			rawLines := toRawLines(tc.diffs)
+			summary := summarizeChanges(rawLines, wsPath)
+			filtered := filterNoise(rawLines, wsPath)
 
-		rawDiffs := []runtime.FileDiff{
-			{ChangeType: "A", Path: "/my-app"},
-			{ChangeType: "C", Path: "/home"},
-			{ChangeType: "C", Path: "/home/dev"},
-			{ChangeType: "A", Path: "/home/dev/.bash_history"},
-			{ChangeType: "A", Path: "/home/dev/.local/share"},
-			{ChangeType: "A", Path: "/home/dev/.local/share/fish"},
-			{ChangeType: "A", Path: "/home/dev/.local/share/fish/fish_history"},
-			// 2 real summarized changes: 1 brew package (3 raw files) + 1 /etc file
-			{ChangeType: "A", Path: "/home/linuxbrew/.linuxbrew/Cellar/jq/1.7/bin/jq"},
-			{ChangeType: "A", Path: "/home/linuxbrew/.linuxbrew/Cellar/jq/1.7/README.md"},
-			{ChangeType: "A", Path: "/home/linuxbrew/.linuxbrew/Cellar/jq/1.7/LICENSE"},
-			{ChangeType: "A", Path: "/etc/custom.conf"},
-		}
-
-		rt = &stubRuntime{
-			id:   "docker",
-			name: "Docker",
-			caps: runtime.Capabilities{SupportsDiff: true, SupportsCommit: true},
-			imageDigests: map[string]string{
-				"glovebox:base": "sha256:base",
-			},
-			containerStates: map[string]*runtime.ContainerState{
-				cName: {Exists: true, Running: false, ImageDigest: "sha256:base"},
-			},
-			diffs: map[string][]runtime.FileDiff{
-				cName: rawDiffs,
-			},
-		}
-
-		sec := buildContainerSection(projectDir, nil)
-		var changesItem *ui.StatusItem
-		for i := range sec.Items {
-			if sec.Items[i].Label == "Changes" {
-				changesItem = &sec.Items[i]
-				break
+			hasSummary := len(summary) > 0
+			if hasSummary != tc.wantChange {
+				t.Fatalf("summarizeChanges hasChanges=%v, want %v (summary=%v)", hasSummary, tc.wantChange, summary)
 			}
-		}
-		if changesItem == nil {
-			t.Fatalf("expected Changes item for container with real changes, got items: %+v", sec.Items)
-		}
-		if changesItem.Value != "2 uncommitted" || changesItem.Status != ui.StatusWarning {
-			t.Errorf("got Changes item %+v, want Value=%q Status=StatusWarning", *changesItem, "2 uncommitted")
-		}
-	})
+
+			// Check status agrees with summarizeChanges and uses len(filtered) for the count
+			sec := buildContainerSection(projectDir, nil)
+			var changesItem *ui.StatusItem
+			for i := range sec.Items {
+				if sec.Items[i].Label == "Changes" {
+					changesItem = &sec.Items[i]
+					break
+				}
+			}
+
+			if !hasSummary {
+				if changesItem != nil {
+					t.Errorf("status reported Changes %+v when summarizeChanges was empty", *changesItem)
+				}
+			} else {
+				if changesItem == nil {
+					t.Fatalf("status omitted Changes item when summarizeChanges=%v", summary)
+				}
+				wantVal := fmt.Sprintf("%d uncommitted", len(filtered))
+				if changesItem.Value != wantVal || changesItem.Status != ui.StatusWarning {
+					t.Errorf("status Changes = %+v, want Value=%q Status=StatusWarning (summary had %d display lines)",
+						*changesItem, wantVal, len(summary))
+				}
+			}
+
+			// Check run --fresh confirmation agrees with status and summarizeChanges
+			promptReader = strings.NewReader("") // EOF aborts if prompted
+			freshErr := confirmFreshDiscard(cName, wsPath)
+			if !hasSummary {
+				if freshErr != nil {
+					t.Errorf("confirmFreshDiscard prompted/errored on clean container: %v", freshErr)
+				}
+			} else {
+				if !errors.Is(freshErr, ErrAborted) {
+					t.Errorf("confirmFreshDiscard = %v, want ErrAborted (prompt expected when status shows changes)", freshErr)
+				}
+			}
+		})
+	}
 }
