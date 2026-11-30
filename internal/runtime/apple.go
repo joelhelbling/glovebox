@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
-	"os"
 	"os/exec"
 	"sort"
 	"strings"
@@ -283,15 +282,15 @@ func parseAppleContainerInspect(output []byte) (*ContainerState, error) {
 // A plain interactive run always asks for a pseudo-TTY, exactly as it did before one-shot
 // commands existed. Only runs carrying a command are terminal-aware: `container run` refuses -t
 // when its own stdin is not a terminal, and a pseudo-TTY rewrites line endings in piped output.
-func (a *AppleRuntime) buildRunArgs(cfg RunConfig) []string {
+func (a *AppleRuntime) buildRunArgs(cfg RunConfig, envFilePath string) []string {
 	flags := "-it"
 	if len(cfg.Command) > 0 {
 		flags = ttyFlag(TTYRequested(a.io))
 	}
-	return appleRunArgs(flags, cfg)
+	return appleRunArgs(flags, cfg, envFilePath)
 }
 
-func appleRunArgs(ttyFlag string, cfg RunConfig) []string {
+func appleRunArgs(ttyFlag string, cfg RunConfig, envFilePath string) []string {
 	args := []string{"run", ttyFlag}
 	if cfg.Remove {
 		args = append(args, "--rm")
@@ -314,15 +313,15 @@ func appleRunArgs(ttyFlag string, cfg RunConfig) []string {
 		}
 	}
 
-	keys := make([]string, 0, len(cfg.Env))
-	for k := range cfg.Env {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	for _, key := range keys {
-		// Pass variable name only on argv; values are supplied via exec.Cmd.Env so they
-		// are never exposed in process listings.
-		args = append(args, "-e", key)
+	if envFilePath != "" {
+		// Pass all resolved environment variables via --env-file using a short-lived
+		// 0600 temp file inside a 0700 directory (removed on return, error, or signal).
+		// This keeps secret values out of CLI argv and out of the host `container` CLI's
+		// own process environment (so variables like DYLD_* cannot affect the host client).
+		// Apple `container run` accepts `--env-file <env-file>` (documented in
+		// apple/container docs/command-reference.md); a regular temp file is used rather
+		// than /dev/fd/3 because Swift Foundation reads env files as regular file paths.
+		args = append(args, "--env-file", envFilePath)
 	}
 
 	args = append(args, cfg.ImageName)
@@ -378,14 +377,31 @@ func (a *AppleRuntime) ExecCommand(name, workspacePath string, argv []string) er
 }
 
 func (a *AppleRuntime) RunInteractive(cfg RunConfig) error {
-	args := a.buildRunArgs(cfg)
+	envPayload, err := formatEnvFile(cfg.Env)
+	if err != nil {
+		return err
+	}
+
+	var envFilePath string
+	var cleanup func()
+	if len(envPayload) > 0 {
+		envFilePath, cleanup, err = createTempEnvFile(envPayload)
+		if err != nil {
+			return err
+		}
+	}
+
+	args := a.buildRunArgs(cfg, envFilePath)
 	cmd := exec.Command("container", args...)
-	cmd.Env = mergeChildEnv(os.Environ(), cfg.Env)
 	cmd.Stdin = a.io.Stdin
 	cmd.Stdout = a.io.Stdout
 	cmd.Stderr = a.io.Stderr
 
-	err := cmd.Run()
+	if cleanup != nil {
+		err = runWithTempEnvFile(cmd, cleanup)
+	} else {
+		err = cmd.Run()
+	}
 	if len(cfg.Command) > 0 {
 		// A one-shot command: `container run` exits with the command's status, and its own
 		// diagnostics have already been streamed to the user.

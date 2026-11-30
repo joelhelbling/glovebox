@@ -2,11 +2,14 @@
 package runtime
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -315,32 +318,153 @@ func parseEnvList(entries []string) map[string]string {
 	return env
 }
 
-// mergeChildEnv returns a child process environment based on base with overrides applied.
-// Existing entries in base whose keys appear in overrides are replaced so resolved values
-// always win and secret values are passed via the child environment instead of CLI argv.
-func mergeChildEnv(base []string, overrides map[string]string) []string {
-	if len(overrides) == 0 {
-		return nil
+// envPipeFDPath is the child-side path of the read end of the pipe passed as cmd.ExtraFiles[0]
+// (file descriptor 3 on Linux and macOS).
+const envPipeFDPath = "/dev/fd/3"
+
+// formatEnvFile serializes env into the line-oriented KEY=VALUE format accepted by
+// `docker --env-file` and Apple `container --env-file`. Keys are sorted for determinism.
+// Newlines and NUL bytes cannot be represented in --env-file and are rejected without
+// echoing variable values.
+func formatEnvFile(env map[string]string) ([]byte, error) {
+	if len(env) == 0 {
+		return nil, nil
 	}
-	out := make([]string, 0, len(base)+len(overrides))
-	for _, entry := range base {
-		k, _, ok := strings.Cut(entry, "=")
-		if ok {
-			if _, overridden := overrides[k]; overridden {
-				continue
-			}
-		}
-		out = append(out, entry)
-	}
-	keys := make([]string, 0, len(overrides))
-	for k := range overrides {
+	keys := make([]string, 0, len(env))
+	for k := range env {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
+
+	var buf bytes.Buffer
 	for _, k := range keys {
-		out = append(out, fmt.Sprintf("%s=%s", k, overrides[k]))
+		if k == "" || strings.ContainsAny(k, "=\r\n\x00") {
+			return nil, fmt.Errorf("invalid environment variable name")
+		}
+		v := env[k]
+		if strings.ContainsAny(v, "\r\n") {
+			return nil, fmt.Errorf("environment variable %s contains a newline, which cannot be passed via --env-file", k)
+		}
+		if strings.ContainsRune(v, 0) {
+			return nil, fmt.Errorf("environment variable %s contains a NUL byte, which cannot be passed via --env-file", k)
+		}
+		buf.WriteString(k)
+		buf.WriteByte('=')
+		buf.WriteString(v)
+		buf.WriteByte('\n')
 	}
-	return out
+	return buf.Bytes(), nil
+}
+
+// runWithEnvPipe executes cmd with the unmodified host environment, feeding envPayload over a
+// pipe inherited on fd 3 (/dev/fd/3) when len(envPayload) > 0. This keeps secret values off
+// disk, out of CLI argv, and out of the host container CLI's own process environment.
+func runWithEnvPipe(cmd *exec.Cmd, envPayload []byte) error {
+	if len(envPayload) == 0 {
+		return cmd.Run()
+	}
+
+	r, w, err := os.Pipe()
+	if err != nil {
+		return fmt.Errorf("creating env pipe: %w", err)
+	}
+
+	cmd.ExtraFiles = append(cmd.ExtraFiles, r)
+	if err := cmd.Start(); err != nil {
+		_ = r.Close()
+		_ = w.Close()
+		return err
+	}
+	// Close the parent's copy of the read end immediately so the writer receives EPIPE if
+	// the child exits before reading the pipe.
+	_ = r.Close()
+
+	writeDone := make(chan struct{})
+	go func() {
+		defer close(writeDone)
+		_, _ = w.Write(envPayload)
+		_ = w.Close()
+	}()
+
+	waitErr := cmd.Wait()
+	<-writeDone
+	return waitErr
+}
+
+// createTempEnvFile writes envPayload to a 0600 file inside a newly created 0700 temp
+// directory, returning the file path and an idempotent cleanup function that removes both
+// the file and directory.
+func createTempEnvFile(envPayload []byte) (string, func(), error) {
+	dir, err := os.MkdirTemp("", "glovebox-env-*")
+	if err != nil {
+		return "", nil, fmt.Errorf("creating temp env directory: %w", err)
+	}
+	if err := os.Chmod(dir, 0700); err != nil {
+		_ = os.RemoveAll(dir)
+		return "", nil, fmt.Errorf("securing temp env directory: %w", err)
+	}
+
+	path := filepath.Join(dir, "env")
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		_ = os.RemoveAll(dir)
+		return "", nil, fmt.Errorf("creating temp env file: %w", err)
+	}
+	if err := f.Chmod(0600); err != nil {
+		_ = f.Close()
+		_ = os.RemoveAll(dir)
+		return "", nil, fmt.Errorf("securing temp env file: %w", err)
+	}
+	if _, err := f.Write(envPayload); err != nil {
+		_ = f.Close()
+		_ = os.RemoveAll(dir)
+		return "", nil, fmt.Errorf("writing temp env file: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		_ = os.RemoveAll(dir)
+		return "", nil, fmt.Errorf("closing temp env file: %w", err)
+	}
+
+	var once sync.Once
+	cleanup := func() {
+		once.Do(func() {
+			_ = os.RemoveAll(dir)
+		})
+	}
+	return path, cleanup, nil
+}
+
+// runWithTempEnvFile executes cmd with the unmodified host environment while guaranteeing
+// cleanup runs immediately on return, error, or SIGINT/SIGTERM.
+func runWithTempEnvFile(cmd *exec.Cmd, cleanup func()) error {
+	defer cleanup()
+
+	var mu sync.Mutex
+	var proc *os.Process
+
+	cancelWatch, _ := stopOnSignal(func(sig os.Signal) {
+		cleanup()
+		if sig == syscall.SIGTERM {
+			mu.Lock()
+			p := proc
+			mu.Unlock()
+			if p != nil {
+				_ = p.Signal(sig)
+			}
+		}
+	})
+	defer cancelWatch()
+
+	mu.Lock()
+	err := cmd.Start()
+	if err == nil {
+		proc = cmd.Process
+	}
+	mu.Unlock()
+	if err != nil {
+		return err
+	}
+	return cmd.Wait()
 }
 
 // resolveAttachShell selects the shell to use when attaching to a running container.

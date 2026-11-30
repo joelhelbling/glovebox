@@ -64,7 +64,7 @@ Glovebox injects secrets and environment variables into containers from four sou
 
 Env files are the preferred way to provide API keys (such as `ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY`, or `OPENAI_API_KEY`) without exporting them into every process on your host.
 
-**Format:** Plain `KEY=VALUE` lines (optional leading `export ` prefix and UTF-8 BOM accepted), full `#` comment lines, and blank lines ignored. Optional matching surrounding single or double quotes are stripped from values; unterminated opening quotes (multi-line values) are rejected. No variable interpolation, command substitution, or inline `#` stripping is performed—`#` inside an unquoted value is kept literal so secrets containing `#` are never truncated. An explicit empty assignment (`KEY=`) in an env file overrides a lower-precedence value (including host `passthrough_env`) with an empty string. Reserved internal variables (`MISE_TRUSTED_CONFIG_PATHS`) cannot be overridden.
+**Format:** Plain `KEY=VALUE` lines (optional leading `export ` prefix and UTF-8 BOM accepted), full `#` comment lines, and blank lines ignored. Optional matching surrounding single or double quotes are stripped from values; unterminated opening quotes (multi-line values) and trailing text after a closing quote (such as `KEY="value" # note`) are rejected. No variable interpolation, command substitution, or inline `#` stripping is performed—`#` inside an unquoted value is kept literal so secrets containing `#` are never truncated. Unquoted values cannot be empty or consist only of `=` (so a bare base64 token pasted without a `KEY=` prefix is never mistaken for a variable name); write `KEY=""` for an intentional empty value (which overrides lower-precedence sources including host `passthrough_env`) and `KEY="="` for a literal `=`. Newlines inside values are not supported. Reserved internal variables (`MISE_TRUSTED_CONFIG_PATHS`) cannot be overridden.
 
 ```bash
 # ~/.glovebox/env (chmod 600)
@@ -84,13 +84,15 @@ glovebox run --fresh -e OPENROUTER_API_KEY=sk-or-temp
 
 Container environment variables are fixed at container creation. If a container already exists, `glovebox run -e ...` reports that the container must be recreated with `--fresh` rather than silently ignoring the flag.
 
+> **Privacy note:** Values passed with `-e NAME=VALUE` appear on `glovebox`'s own command line (visible to local users via `ps`) and are typically saved in your shell history. Use `~/.glovebox/env` or `.glovebox/env` when keeping secret values private on the host matters.
+
 ### Safety & Security Notes
 
-- **Values are never printed:** Startup banners, `glovebox status`, drift warnings, container labels, and error messages only ever show variable names and their source (`project file`, `global file`, `host`, or `-e flag`).
+- **Values are never printed or exposed to the container CLI environment:** Startup banners, `glovebox status`, drift warnings, container labels, and error messages only ever show variable names and their source (`project file`, `global file`, `host`, or `-e flag`). Resolved variables are delivered to the container runtime via `--env-file` (an in-memory pipe on Docker; a short-lived `0600` file inside a `0700` temp directory on Apple Containers), keeping values out of runtime CLI arguments and out of the host `docker`/`container` client's own process environment.
 - **File permissions:** Restrict env files with `chmod 600 ~/.glovebox/env` and `chmod 600 .glovebox/env`. Glovebox warns if either file is readable by group or others.
 - **Git safety:** `.glovebox/env` lives next to `.glovebox/profile.yaml`, which is normally committed. Keep `.glovebox/env` in `.gitignore` (`glovebox init` adds it automatically in git repositories). Glovebox warns on `run` and `status` if `.glovebox/env` is tracked by git or not ignored.
 - **Mount visibility:** Your project directory is mounted into the container at `/<project-name>`, so `<project>/.glovebox/env` is readable inside the container filesystem as well as via its injected environment variables. Only put secrets in `.glovebox/env` that you intend that project's container to have access to.
-- **Environment drift:** Glovebox records injected variable names (never values) on the container and warns if keys are added, removed, or changed in your env files or host environment so you know when to run `glovebox run --fresh`.
+- **Environment drift:** Glovebox records injected variable names (never values) on the container and warns if keys are added, removed, or changed in your env files or host environment so you know when to run `glovebox run --fresh`. Variables overridden with `-e` are exempted from drift warnings by variable name so one-off overrides do not cause permanent drift notices (editing a same-named key in an env file will therefore not trigger a drift warning for that variable until the container is recreated).
 
 ## Environment Variable Passthrough
 
