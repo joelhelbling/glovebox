@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/joelhelbling/glovebox/internal/envfile"
 	"github.com/joelhelbling/glovebox/internal/mod"
 	"github.com/joelhelbling/glovebox/internal/profile"
 	"github.com/spf13/cobra"
@@ -132,6 +133,7 @@ func runInitWithReader(cmd *cobra.Command, reader *bufio.Reader, skipPostInit bo
 
 	// Determine profile path
 	var profilePath string
+	var projectDir string
 	if initBase {
 		var err error
 		profilePath, err = profile.GlobalPath()
@@ -139,11 +141,12 @@ func runInitWithReader(cmd *cobra.Command, reader *bufio.Reader, skipPostInit bo
 			return fmt.Errorf("getting global profile path: %w", err)
 		}
 	} else {
-		cwd, err := os.Getwd()
+		var err error
+		projectDir, err = os.Getwd()
 		if err != nil {
 			return fmt.Errorf("getting current directory: %w", err)
 		}
-		profilePath = profile.ProjectPath(cwd)
+		profilePath = profile.ProjectPath(projectDir)
 	}
 
 	// Check if profile already exists
@@ -204,12 +207,22 @@ func runInitWithReader(cmd *cobra.Command, reader *bufio.Reader, skipPostInit bo
 
 	colorGreen.Printf("✓ Profile created at %s\n", profilePath)
 
+	if !initBase {
+		if added, err := envfile.EnsureGitignore(projectDir); err == nil && added {
+			colorGreen.Println("✓ Added .glovebox/env to .gitignore")
+		}
+	}
+
 	if len(skippedBaseMods) > 0 {
 		fmt.Printf("Note: skipped preset mods already in base profile: %s\n", strings.Join(skippedBaseMods, ", "))
 	}
 
 	if len(suggestedVars) > 0 && nonInteractiveMods {
-		colorYellow.Printf("Hint: selected mods use %s. Add to 'passthrough_env' in %s if needed.\n", strings.Join(suggestedVars, ", "), collapsePath(profilePath))
+		if initBase {
+			colorYellow.Printf("Hint: selected mods use %s. Put keys in ~/.glovebox/env (chmod 600), or add to 'passthrough_env' in %s.\n", strings.Join(suggestedVars, ", "), collapsePath(profilePath))
+		} else {
+			colorYellow.Printf("Hint: selected mods use %s. Put keys in ~/.glovebox/env or .glovebox/env (chmod 600, keep .glovebox/env in .gitignore), or add to 'passthrough_env' in %s.\n", strings.Join(suggestedVars, ", "), collapsePath(profilePath))
+		}
 	}
 
 	// Offer post-init options (skip entirely during 'glovebox run' handoff, or skip interactive menu in flag-driven mode)
@@ -385,7 +398,7 @@ func selectNonInteractiveMods() ([]string, []string, error) {
 }
 
 // collectSuggestedEnv gathers deduplicated suggested_env variables from selectedMods.
-// For project profiles (!isBase), variables already configured in the global profile are excluded.
+// Variables already configured in env files or (for project profiles) in the global profile are excluded.
 func collectSuggestedEnv(selectedMods []string, isBase bool) []string {
 	existing := make(map[string]bool)
 	if !isBase {
@@ -393,6 +406,17 @@ func collectSuggestedEnv(selectedMods []string, isBase bool) []string {
 			for _, envVar := range globalProfile.PassthroughEnv {
 				existing[envVar] = true
 			}
+		}
+	}
+	resolveDir := ""
+	if !isBase {
+		if cwd, err := os.Getwd(); err == nil {
+			resolveDir = cwd
+		}
+	}
+	if res, err := envfile.Resolve(envfile.ResolveOptions{ProjectDir: resolveDir}); err == nil {
+		for _, v := range res.FileVars {
+			existing[v.Name] = true
 		}
 	}
 
@@ -420,7 +444,9 @@ func promptSuggestedEnv(reader *bufio.Reader, suggestedVars []string) []string {
 	if len(suggestedVars) == 0 {
 		return nil
 	}
-	fmt.Printf("\nPass through suggested environment variables (%s) from host? [y/N]: ", strings.Join(suggestedVars, ", "))
+	fmt.Printf("\nSuggested environment variables: %s\n", strings.Join(suggestedVars, ", "))
+	fmt.Println("Recommended: put API keys in ~/.glovebox/env or .glovebox/env (chmod 600).")
+	fmt.Printf("Pass %s through from host environment instead? [y/N]: ", strings.Join(suggestedVars, ", "))
 	response, err := reader.ReadString('\n')
 	response = strings.TrimSpace(strings.ToLower(response))
 	if err != nil && response == "" {
@@ -551,6 +577,11 @@ func showNextSteps(isBase bool) {
 	fmt.Println("  glovebox mod create <name>   # Create a custom mod")
 	fmt.Println("  glovebox mod list            # See available mods")
 	fmt.Println("  $EDITOR <profile-path>       # Edit profile directly")
+	if isBase {
+		fmt.Println("  ~/.glovebox/env              # Shared secrets (KEY=VALUE, chmod 600)")
+	} else {
+		fmt.Println("  .glovebox/env                # Project secrets (KEY=VALUE, chmod 600, keep in .gitignore)")
+	}
 }
 
 func interactiveModSelection(reader *bufio.Reader, isBase bool) ([]string, error) {

@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/joelhelbling/glovebox/internal/docker"
+	"github.com/joelhelbling/glovebox/internal/envfile"
 	"github.com/joelhelbling/glovebox/internal/generator"
 	"github.com/joelhelbling/glovebox/internal/profile"
 	"github.com/joelhelbling/glovebox/internal/runtime"
@@ -301,6 +302,34 @@ func buildContainerSection(cwd string, rtErr error) ui.StatusSection {
 		} else {
 			section.Items = append(section.Items,
 				ui.StatusItem{Label: "Status", Value: "Will be created on first run", Status: ui.StatusInfo},
+			)
+		}
+	}
+
+	// Secrets from env files (~/.glovebox/env and <project>/.glovebox/env)
+	envRes, envErr := envfile.Resolve(envfile.ResolveOptions{
+		ProjectDir:    absPath,
+		CheckWarnings: true,
+		DisplayPath:   collapsePath,
+	})
+	if envErr != nil {
+		section.Items = append(section.Items,
+			ui.StatusItem{Label: "Secrets", Value: firstLine(envErr.Error()), Status: ui.StatusWarning},
+		)
+	} else {
+		if len(envRes.FileVars) > 0 {
+			section.Items = append(section.Items,
+				ui.StatusItem{Label: "Secrets", Value: fmt.Sprintf("%d configured", len(envRes.FileVars))},
+			)
+			for _, v := range envRes.FileVars {
+				section.Items = append(section.Items,
+					ui.StatusItem{Value: v.String(), IsList: true, Indent: 1, Status: ui.StatusOK},
+				)
+			}
+		}
+		for _, w := range envRes.Warnings {
+			section.Items = append(section.Items,
+				ui.StatusItem{Value: w, Status: ui.StatusWarning, Indent: 1},
 			)
 		}
 	}

@@ -3,11 +3,11 @@ package cmd
 import (
 	"errors"
 	"fmt"
-	"os"
 	"sort"
 	"strings"
 
 	"github.com/joelhelbling/glovebox/internal/digest"
+	"github.com/joelhelbling/glovebox/internal/envfile"
 	"github.com/joelhelbling/glovebox/internal/generator"
 	"github.com/joelhelbling/glovebox/internal/profile"
 	"github.com/joelhelbling/glovebox/internal/runtime"
@@ -186,7 +186,8 @@ func (d containerDrift) FormatEnvSummary() string {
 }
 
 // checkContainerDrift compares an existing container's state against the current image
-// digest and current effective host-set passthrough_env variables. Makes zero CLI calls.
+// digest and current effective environment variables (from env files and passthrough_env).
+// Makes zero CLI calls.
 func checkContainerDrift(projectDir string, state *runtime.ContainerState, currentImageDigest string) containerDrift {
 	var d containerDrift
 	if state == nil || !state.Exists {
@@ -202,17 +203,16 @@ func checkContainerDrift(projectDir string, state *runtime.ContainerState, curre
 		return d
 	}
 
-	desiredEnv := make(map[string]string)
-	var desiredKeys []string
-	for _, key := range passthroughEnv {
-		if val := os.Getenv(key); val != "" {
-			if _, seen := desiredEnv[key]; !seen {
-				desiredEnv[key] = val
-				desiredKeys = append(desiredKeys, key)
-			}
-		}
+	envRes, err := envfile.Resolve(envfile.ResolveOptions{
+		ProjectDir:       projectDir,
+		PassthroughNames: passthroughEnv,
+	})
+	if err != nil {
+		return d
 	}
-	sort.Strings(desiredKeys)
+
+	desiredEnv := envRes.Values
+	desiredKeys := envRes.Keys()
 
 	labelVal, hasLabel := state.Labels[runtime.PassthroughEnvLabel]
 	if hasLabel {

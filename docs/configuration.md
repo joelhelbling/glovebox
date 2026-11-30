@@ -51,9 +51,50 @@ Create with: `glovebox init`
 | `mods` | List of mod IDs to include |
 | `passthrough_env` | Environment variables to pass from host |
 
+## Secrets & Environment Variables
+
+Glovebox injects secrets and environment variables into containers from four sources, in order of precedence (most specific wins):
+
+1. `glovebox run -e NAME=VALUE` (repeatable) — one-off override for a single container creation
+2. `<project>/.glovebox/env` — project-scoped secrets
+3. `~/.glovebox/env` — shared secrets available to all projects
+4. `passthrough_env` in `profile.yaml` — variables copied from the host shell environment
+
+### Env Files (`~/.glovebox/env` and `.glovebox/env`)
+
+Env files are the preferred way to provide API keys (such as `ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY`, or `OPENAI_API_KEY`) without exporting them into every process on your host.
+
+**Format:** Plain `KEY=VALUE` lines, `#` comment lines, and blank lines ignored. Optional matching surrounding single or double quotes are stripped from values. No variable interpolation or command substitution is performed.
+
+```bash
+# ~/.glovebox/env (chmod 600)
+ANTHROPIC_API_KEY=sk-ant-...
+OPENROUTER_API_KEY="sk-or-..."
+```
+
+Because env files take precedence over `passthrough_env`, a project-scoped key in `.glovebox/env` will not be silently overridden by a broader key exported in your host shell.
+
+### One-Off Overrides (`glovebox run -e`)
+
+Pass `-e NAME=VALUE` (repeatable) to `glovebox run` to override a variable for a new container (`run` with no container, `run --fresh`, or `run --rm`):
+
+```bash
+glovebox run --fresh -e OPENROUTER_API_KEY=sk-or-temp
+```
+
+Container environment variables are fixed at container creation. If a container already exists, `glovebox run -e ...` reports that the container must be recreated with `--fresh` rather than silently ignoring the flag.
+
+### Safety & Security Notes
+
+- **Values are never printed:** Startup banners, `glovebox status`, drift warnings, container labels, and error messages only ever show variable names and their source (`project file`, `global file`, `host`, or `-e flag`).
+- **File permissions:** Restrict env files with `chmod 600 ~/.glovebox/env` and `chmod 600 .glovebox/env`. Glovebox warns if either file is readable by group or others.
+- **Git safety:** `.glovebox/env` lives next to `.glovebox/profile.yaml`, which is normally committed. Keep `.glovebox/env` in `.gitignore` (`glovebox init` adds it automatically in git repositories). Glovebox warns on `run` and `status` if `.glovebox/env` is tracked by git or not ignored.
+- **Mount visibility:** Your project directory is mounted into the container at `/<project-name>`, so `<project>/.glovebox/env` is readable inside the container filesystem as well as via its injected environment variables. Only put secrets in `.glovebox/env` that you intend that project's container to have access to.
+- **Environment drift:** Glovebox records injected variable names (never values) on the container and warns if keys are added, removed, or changed in your env files or host environment so you know when to run `glovebox run --fresh`.
+
 ## Environment Variable Passthrough
 
-Glovebox can pass environment variables from your host to the container. This is essential for API keys, tokens, and other credentials.
+`passthrough_env` in `profile.yaml` continues to work unchanged for copying variables already exported in your host shell:
 
 ### Configuration
 
@@ -73,10 +114,11 @@ passthrough_env:
 - Variables from both global and project profiles are merged
 - Only variables that are set in your host environment are passed through
 - If a variable isn't set on the host, it's silently skipped
+- Variables defined in `~/.glovebox/env`, `.glovebox/env`, or `-e` override the host value
 
 ### Visibility
 
-When entering a container, Glovebox shows the active runtime and which variables are being passed:
+When entering a container, Glovebox shows the active runtime and which variables are being injected (by name and source only):
 
 ```
   ┃ glovebox
@@ -86,14 +128,14 @@ When entering a container, Glovebox shows the active runtime and which variables
   ┃ Runtime     Apple Containers
   ┃ Image       glovebox:my-app-abc1234
   ┃ Container   glovebox-my-app-abc1234 (new)
-  ┃ Env         ANTHROPIC_API_KEY, GITHUB_TOKEN
+  ┃ Env         ANTHROPIC_API_KEY (global file), GITHUB_TOKEN (host)
 ```
 
-`glovebox status` also lists configured `passthrough_env` variables along with whether each is currently set on your host.
+`glovebox status` lists configured secrets by name and source alongside `passthrough_env` variables.
 
 ### Security Note
 
-Passthrough variables are visible inside the container. Anyone (or any code) with access to the container can read them. This is intentional—they're needed for tools to work—but be aware of what you're exposing.
+Injected environment variables (from env files, `-e`, or `passthrough_env`) are visible inside the container. Anyone (or any code) with access to the container can read them. This is intentional—they're needed for tools to work—but be aware of what you're exposing.
 
 ## Runtime Selection (`GLOVEBOX_RUNTIME`)
 
@@ -111,6 +153,7 @@ The `--runtime` flag takes precedence over `GLOVEBOX_RUNTIME`.
 | Path | Purpose |
 |------|---------|
 | `~/.glovebox/profile.yaml` | Global profile (base image definition) |
+| `~/.glovebox/env` | Shared secrets (`KEY=VALUE`, `chmod 600`) |
 | `~/.glovebox/Dockerfile` | Generated base Dockerfile |
 | `~/.glovebox/mods/` | Custom global mods |
 
@@ -119,6 +162,7 @@ The `--runtime` flag takes precedence over `GLOVEBOX_RUNTIME`.
 | Path | Purpose |
 |------|---------|
 | `.glovebox/profile.yaml` | Project profile (extends base) |
+| `.glovebox/env` | Project-scoped secrets (`KEY=VALUE`, `chmod 600`, keep in `.gitignore`) |
 | `.glovebox/Dockerfile` | Generated project Dockerfile |
 | `.glovebox/mods/` | Custom project mods |
 

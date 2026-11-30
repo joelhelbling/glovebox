@@ -422,3 +422,46 @@ func TestCompleteAddModsExcludesInstalled(t *testing.T) {
 		t.Error("expected completeAvailableMods to still include installed mod 'editors/vim'")
 	}
 }
+
+func TestAddSuggestedEnvHintMentionsEnvFilesAndSkipsConfigured(t *testing.T) {
+	origAddBase := addBase
+	t.Cleanup(func() { addBase = origAddBase })
+
+	tmpHome := t.TempDir()
+	t.Setenv("HOME", tmpHome)
+
+	gp := profile.NewProfile()
+	gp.Mods = []string{"os/ubuntu"}
+	globalPath, _ := profile.GlobalPath()
+	if err := gp.SaveTo(globalPath); err != nil {
+		t.Fatal(err)
+	}
+
+	// Put OPENAI_API_KEY in ~/.glovebox/env; leave ANTHROPIC_API_KEY unconfigured
+	secretVal := "SECRET_OPENAI_VALUE_NOT_PRINTED"
+	globalEnvPath := filepath.Join(tmpHome, ".glovebox", "env")
+	if err := os.WriteFile(globalEnvPath, []byte("OPENAI_API_KEY="+secretVal+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	addBase = true
+	out, err := captureStdout(t, func() error {
+		return runAdd(addCmd, []string{"ai/claude-code", "ai/opencode"})
+	})
+	if err != nil {
+		t.Fatalf("runAdd() error: %v", err)
+	}
+
+	if strings.Contains(out, secretVal) {
+		t.Errorf("add output leaked secret value:\n%s", out)
+	}
+	if !strings.Contains(out, "~/.glovebox/env") {
+		t.Errorf("expected suggested_env hint to mention ~/.glovebox/env, got:\n%s", out)
+	}
+	if !strings.Contains(out, "ANTHROPIC_API_KEY") {
+		t.Errorf("expected hint for unconfigured ANTHROPIC_API_KEY, got:\n%s", out)
+	}
+	if strings.Contains(out, "OPENAI_API_KEY") {
+		t.Errorf("did not expect hint for OPENAI_API_KEY already in ~/.glovebox/env, got:\n%s", out)
+	}
+}
