@@ -8,6 +8,8 @@ provides:
   - gemini-cli
 suggested_env:
   - GEMINI_API_KEY
+persist:
+  - ~/.gemini
 
 # On Alpine, nodejs is a system package so npm install -g requires root
 run_as_root: |

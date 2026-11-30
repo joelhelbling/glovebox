@@ -33,6 +33,7 @@ type Profile struct {
 	Version        int       `yaml:"version"`
 	Mods           []string  `yaml:"mods"`
 	PassthroughEnv []string  `yaml:"passthrough_env,omitempty"`
+	IsolateState   bool      `yaml:"isolate_state,omitempty"`
 	Build          BuildInfo `yaml:"build,omitempty"`
 
 	// Path is not serialized - it's the location this profile was loaded from
@@ -367,4 +368,25 @@ func EffectivePassthroughEnv(projectDir string) ([]string, error) {
 	}
 
 	return result, nil
+}
+
+// EffectiveIsolateState reports whether state directories should be isolated for projectDir.
+// Checks the project profile first; falls back to the global profile if no project profile exists.
+func EffectiveIsolateState(projectDir string) (bool, error) {
+	projectProfile, err := LoadProject(projectDir)
+	if err != nil {
+		return false, fmt.Errorf("loading project profile: %w", err)
+	}
+	if projectProfile != nil {
+		return projectProfile.IsolateState, nil
+	}
+
+	globalProfile, err := LoadGlobal()
+	if err != nil {
+		return false, fmt.Errorf("loading global profile: %w", err)
+	}
+	if globalProfile != nil {
+		return globalProfile.IsolateState, nil
+	}
+	return false, nil
 }

@@ -50,6 +50,7 @@ Create with: `glovebox init`
 | `version` | Profile format version (currently `1`) |
 | `mods` | List of mod IDs to include |
 | `passthrough_env` | Environment variables to pass from host |
+| `isolate_state` | When `true`, isolate persisted agent state directories per project instead of sharing across projects (default: `false`) |
 
 ## Secrets & Environment Variables
 
@@ -139,6 +140,31 @@ When entering a container, Glovebox shows the active runtime and which variables
 
 Injected environment variables (from env files, `-e`, or `passthrough_env`) are visible inside the container. Anyone (or any code) with access to the container can read them. This is intentional—they're needed for tools to work—but be aware of what you're exposing.
 
+## Persisted Agent State
+
+AI coding assistant mods can declare `persist:` directories (such as `~/.claude`, `~/.gemini`, or `~/.local/share/opencode`) so logins and agent state survive container resets, `run --fresh`, `run --rm`, and image rebuilds.
+
+### How It Works
+
+- **Shared by default:** Each declared directory is backed by an owner-only (`0700`) host directory under `~/.glovebox/state/<mod-name>/<path>` and bind-mounted into the container at `/home/dev/<path>`. Log in once in any container and every later container is already logged in.
+- **Per-project isolation:** Set `isolate_state: true` in `.glovebox/profile.yaml` to scope that project's mounts under `~/.glovebox/state/projects/<container-name>/<mod-name>/<path>` instead of the shared directory:
+
+  ```yaml
+  version: 1
+  isolate_state: true
+  mods:
+    - ai/claude-code
+  ```
+
+- **Directories only:** `persist:` entries must be directories inside the container user's home directory (`~/...` or `/home/dev/...`). Single files, `..` traversal, and paths outside home are rejected because agents commonly update credentials via atomic write-then-rename.
+- **Never mounts host agent directories:** Glovebox **never** mounts your host's real `~/.claude`, `~/.codex`, `~/.gemini`, etc. On macOS some agents keep credentials in the Keychain anyway, and those host directories contain settings, hooks, and MCP configurations that host agents execute—mounting them read-write would let sandboxed code execute on the host.
+
+### Security Notes
+
+- **Sandbox read/write access:** Anything mounted into a container is readable and writable by everything that runs inside the sandbox.
+- **Shared state blast radius:** With shared state (the default), a login is available to every project's container, and one container can modify agent settings or state that other containers load. Set `isolate_state: true` in `.glovebox/profile.yaml` when working with untrusted code that should not see or alter your shared agent state.
+- **Scope of exposure:** Persisting state does not change what a container can reach once you have logged in inside it; it changes how widely one login is shared across containers.
+
 ## Runtime Selection (`GLOVEBOX_RUNTIME`)
 
 By default, Glovebox auto-detects the container runtime (preferring Apple Containers on macOS and falling back to Docker). You can override this with:
@@ -158,6 +184,7 @@ The `--runtime` flag takes precedence over `GLOVEBOX_RUNTIME`.
 | `~/.glovebox/env` | Shared secrets (`KEY=VALUE`, `chmod 600`) |
 | `~/.glovebox/Dockerfile` | Generated base Dockerfile |
 | `~/.glovebox/mods/` | Custom global mods |
+| `~/.glovebox/state/` | Persisted agent state directories (shared and per-project isolated, `0700`) |
 
 ### Project Files
 

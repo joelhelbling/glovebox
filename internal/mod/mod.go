@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 
@@ -27,6 +28,91 @@ type Mod struct {
 	Env            map[string]string `yaml:"env,omitempty"`
 	UserShell      string            `yaml:"user_shell,omitempty"`
 	SuggestedEnv   []string          `yaml:"suggested_env,omitempty"`
+	Persist        []string          `yaml:"persist,omitempty"`
+}
+
+// containerHomeDir is the container user's home directory that persist paths must stay inside.
+const containerHomeDir = "/home/dev"
+
+// ValidatePersistPath validates a single mod persist directory entry and returns its
+// normalized path relative to the container user's home directory (e.g. "~/.claude" -> ".claude").
+//
+// Rules:
+//   - Must be inside the container user's home directory ("~/..." or "/home/dev/...").
+//   - Must not target the entire home directory ("~", "~/", "/home/dev", "/home/dev/").
+//   - Must not contain ".." traversal segments or NUL bytes.
+//   - Must look like a directory, not a file (rejects file extensions like .json/.yaml/.toml,
+//     while allowing dot-directories such as .claude and .d directories such as conf.d).
+func ValidatePersistPath(raw string) (string, error) {
+	p := strings.TrimSpace(raw)
+	if p == "" {
+		return "", fmt.Errorf("persist path must not be empty")
+	}
+	if strings.ContainsRune(p, 0) {
+		return "", fmt.Errorf("persist path %q contains invalid NUL byte", raw)
+	}
+	if strings.Contains(p, "\\") {
+		return "", fmt.Errorf("persist path %q must use forward slashes", raw)
+	}
+
+	// Reject any raw ".." path component before normalization so paths like "~/.claude/../.ssh"
+	// or "/home/dev/../etc" are rejected unconditionally.
+	for _, seg := range strings.Split(p, "/") {
+		if seg == ".." {
+			return "", fmt.Errorf("persist path %q must not contain '..'", raw)
+		}
+	}
+
+	var rel string
+	switch {
+	case p == "~" || p == "~/":
+		return "", fmt.Errorf("persist path %q must specify a subdirectory under home, not home itself", raw)
+	case strings.HasPrefix(p, "~/"):
+		rel = strings.TrimPrefix(p, "~/")
+	case p == containerHomeDir || p == containerHomeDir+"/":
+		return "", fmt.Errorf("persist path %q must specify a subdirectory under %s, not home itself", raw, containerHomeDir)
+	case strings.HasPrefix(p, containerHomeDir+"/"):
+		rel = strings.TrimPrefix(p, containerHomeDir+"/")
+	case strings.HasPrefix(p, "/"):
+		return "", fmt.Errorf("persist path %q must be inside %s (absolute paths outside home are not allowed)", raw, containerHomeDir)
+	default:
+		return "", fmt.Errorf("persist path %q must start with ~/ or %s/", raw, containerHomeDir)
+	}
+
+	rel = strings.TrimRight(rel, "/")
+	cleaned := path.Clean(rel)
+	if cleaned == "" || cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") {
+		return "", fmt.Errorf("persist path %q does not resolve to a subdirectory under home", raw)
+	}
+	for _, seg := range strings.Split(cleaned, "/") {
+		if seg == ".." || seg == "." || seg == "" {
+			return "", fmt.Errorf("persist path %q contains invalid path segment", raw)
+		}
+	}
+
+	// Reject file-looking entries (persist entries must be directories because bind-mounting
+	// a single file breaks atomic write-then-rename updates). Leading dots on hidden directories
+	// (e.g. ".claude") and ".d" directories (e.g. "conf.d") are allowed.
+	base := path.Base(cleaned)
+	trimmedBase := strings.TrimPrefix(base, ".")
+	if ext := path.Ext(trimmedBase); ext != "" && ext != ".d" {
+		return "", fmt.Errorf("persist path %q looks like a file (persist entries must be directories)", raw)
+	}
+
+	return cleaned, nil
+}
+
+// ValidatePersist validates all persist entries declared on a mod.
+func ValidatePersist(m *Mod) error {
+	if m == nil {
+		return nil
+	}
+	for _, p := range m.Persist {
+		if _, err := ValidatePersistPath(p); err != nil {
+			return fmt.Errorf("mod %q: %w", m.Name, err)
+		}
+	}
+	return nil
 }
 
 // EffectiveProvides returns what this mod provides: explicit provides plus the mod's own name
@@ -70,6 +156,9 @@ func loadFromFile(path string) (*Mod, error) {
 	if err := yaml.Unmarshal(data, &m); err != nil {
 		return nil, fmt.Errorf("parsing mod: %w", err)
 	}
+	if err := ValidatePersist(&m); err != nil {
+		return nil, err
+	}
 
 	return &m, nil
 }
@@ -99,8 +188,12 @@ func Load(id string) (*Mod, error) {
 	// Check local filesystem paths first
 	for _, searchPath := range modSearchPaths() {
 		fullPath := filepath.Join(searchPath, filename)
-		if m, err := loadFromFile(fullPath); err == nil {
+		m, err := loadFromFile(fullPath)
+		if err == nil {
 			return m, nil
+		}
+		if !os.IsNotExist(err) {
+			return nil, fmt.Errorf("loading local mod %s: %w", id, err)
 		}
 	}
 
@@ -114,6 +207,9 @@ func Load(id string) (*Mod, error) {
 	var m Mod
 	if err := yaml.Unmarshal(data, &m); err != nil {
 		return nil, fmt.Errorf("parsing mod %s: %w", id, err)
+	}
+	if err := ValidatePersist(&m); err != nil {
+		return nil, err
 	}
 
 	return &m, nil
@@ -495,6 +591,13 @@ func ValidateMods(mods []*Mod) (*Mod, error) {
 	// Check for cross-OS dependency issues
 	if err := ValidateCrossOSDependencies(mods, osMod); err != nil {
 		return nil, err
+	}
+
+	// Validate persist entries on all mods
+	for _, m := range mods {
+		if err := ValidatePersist(m); err != nil {
+			return nil, err
+		}
 	}
 
 	return osMod, nil
