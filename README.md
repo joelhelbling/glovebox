@@ -58,6 +58,15 @@ glovebox run
 
 You're now inside a sandboxed container with your project mounted at `/my-app`.
 
+To run a command in the container instead of opening a shell, put it after `--`:
+
+```bash
+glovebox run -- claude -c "Do the thing"
+```
+
+The command runs in the project's container, its exit status becomes glovebox's, and options
+after `--` belong to the command rather than to glovebox.
+
 ### Clean Up
 
 Remove all glovebox containers and images:

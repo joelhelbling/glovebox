@@ -4,7 +4,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 )
 
 // withFakeCLI puts a stand-in runtime CLI (docker, container) at the front of PATH for the
@@ -36,6 +38,44 @@ func withFakeCLI(t *testing.T, name, stdout, stderr string, exitCode int) {
 func withoutCLI(t *testing.T) {
 	t.Helper()
 	t.Setenv("PATH", t.TempDir())
+}
+
+// withFakeCLIScript installs a fake runtime CLI whose behavior is the given shell snippet. Each
+// invocation is appended to a log file as a single line of arguments, so a test can assert which
+// commands the runtime ran, in order, and with which argv.
+//
+// The snippet runs after the log line is written and may use $1, $2, ... to dispatch on the
+// subcommand. The log path is returned.
+func withFakeCLIScript(t *testing.T, name, snippet string) string {
+	t.Helper()
+
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, name+".log")
+	script := "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$FAKE_CLI_LOG\"\n" + snippet + "\n"
+
+	if err := os.WriteFile(filepath.Join(dir, name), []byte(script), 0o755); err != nil {
+		t.Fatalf("writing fake %s: %v", name, err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("FAKE_CLI_LOG", logPath)
+	return logPath
+}
+
+// fakeCLICalls reads back the invocations recorded by withFakeCLIScript, one line per call.
+func fakeCLICalls(t *testing.T, logPath string) []string {
+	t.Helper()
+
+	raw, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("reading fake CLI log: %v", err)
+	}
+	var calls []string
+	for _, line := range strings.Split(strings.TrimRight(string(raw), "\n"), "\n") {
+		if line != "" {
+			calls = append(calls, line)
+		}
+	}
+	return calls
 }
 
 // notFoundMessagesAreReal / notFoundMessagesAreUnrelated group the CLI messages used by the
@@ -76,3 +116,25 @@ var (
 		"Error response from daemon: Could not find image in local storage: build failed",
 	}
 )
+
+// waitForFakeCLILog blocks until the fake CLI has recorded an invocation containing want, so a
+// test can interrupt Glovebox at an exact point in a sequence of CLI calls. It fails the test if
+// the call never happens.
+func waitForFakeCLILog(t *testing.T, logPath, want string) {
+	t.Helper()
+
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if raw, err := os.ReadFile(logPath); err == nil {
+			for _, line := range strings.Split(string(raw), "\n") {
+				if strings.Contains(line, want) {
+					return
+				}
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the fake CLI never ran a call containing %q", want)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}

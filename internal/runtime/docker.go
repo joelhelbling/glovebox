@@ -3,10 +3,12 @@ package runtime
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os/exec"
 	"sort"
 	"strings"
+	"sync"
 )
 
 // Compile-time check that DockerRuntime implements Runtime.
@@ -77,7 +79,7 @@ func isDockerContainerNotFound(output string) bool {
 
 func (d *DockerRuntime) BuildImage(dockerfilePath, contextDir, imageName string) error {
 	cmd := exec.Command("docker", "build", "-t", imageName, "-f", dockerfilePath, contextDir)
-	cmd.Stdout = d.io.Stdout
+	cmd.Stdout = d.io.buildOutput()
 	cmd.Stderr = d.io.Stderr
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("docker build failed: %w", err)
@@ -119,8 +121,29 @@ func (d *DockerRuntime) ContainerRunning(name string) bool {
 }
 
 // buildRunArgs constructs the argument list for `docker run`.
+//
+// A plain interactive run always asks for a pseudo-TTY, exactly as it did before one-shot
+// commands existed. Only runs carrying a command are terminal-aware: `docker run` refuses -t when
+// its own stdin is not a terminal, and a pseudo-TTY rewrites line endings in piped output.
 func (d *DockerRuntime) buildRunArgs(cfg RunConfig) []string {
-	args := []string{"run", "-it"}
+	flags := "-it"
+	if len(cfg.Command) > 0 {
+		flags = ttyFlag(TTYRequested(d.io))
+	}
+	return dockerRunArgs(flags, cfg)
+}
+
+// ttyFlag returns the flag pair that asks the container CLI for stdin and, when Glovebox is
+// attached to a terminal, a pseudo-TTY as well.
+func ttyFlag(tty bool) string {
+	if tty {
+		return "-it"
+	}
+	return "-i"
+}
+
+func dockerRunArgs(ttyFlag string, cfg RunConfig) []string {
+	args := []string{"run", ttyFlag}
 	if cfg.Remove {
 		args = append(args, "--rm")
 	}
@@ -155,7 +178,187 @@ func (d *DockerRuntime) buildRunArgs(cfg RunConfig) []string {
 	}
 
 	args = append(args, cfg.ImageName)
+	args = append(args, cfg.Command...)
 	return args
+}
+
+// CreateDetached creates the container with `docker create` without starting it, so a one-shot
+// command can be run inside it with ExecCommand while the container keeps the image's default
+// init process.
+//
+// A pseudo-TTY is always recorded, even when Glovebox is not attached to a terminal: Docker
+// keeps the master side of a TTY-enabled container open while it runs detached, which is what
+// keeps the container's shell init process alive long enough to `docker exec` into it.
+//
+// No interrupt guard is armed here because nothing is started here. An interrupt landing during
+// `docker create` leaves at most a container that was created and never started, and that is left
+// in place on purpose: there is no running process to tear down, and a later `glovebox run` (or
+// the ExecCommand this call is paired with) reuses the container. The start of that container is
+// guarded where it happens, in ExecCommand.
+func (d *DockerRuntime) CreateDetached(cfg RunConfig) error {
+	// The container is created to be exec'd into later: it keeps the image's default init process
+	// and is never auto-removed.
+	cfg.Command = nil
+	cfg.Remove = false
+	args := dockerRunArgs("-it", cfg)
+	args[0] = "create"
+
+	cmd := exec.Command("docker", args...)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		if msg := strings.TrimSpace(stderr.String()); msg != "" {
+			return fmt.Errorf("creating container %s: %w: %s", cfg.ContainerName, err, msg)
+		}
+		return fmt.Errorf("creating container %s: %w", cfg.ContainerName, err)
+	}
+	return nil
+}
+
+// buildExecArgs constructs the argument list for `docker exec` running a one-shot command.
+// The argv is appended verbatim after the container name: Docker stops parsing its own flags at
+// the container name, so options belonging to the command (for example `ls -la`) are not eaten.
+func (d *DockerRuntime) buildExecArgs(name, workspacePath string, argv []string) []string {
+	return dockerExecArgs(ttyFlag(TTYRequested(d.io)), name, workspacePath, argv)
+}
+
+func dockerExecArgs(ttyFlag, name, workspacePath string, argv []string) []string {
+	args := []string{"exec", ttyFlag}
+	if workspacePath != "" {
+		args = append(args, "-w", workspacePath)
+	}
+	args = append(args, name)
+	return append(args, argv...)
+}
+
+// startDetached brings a stopped container up without attaching a session to it, which is how
+// ExecCommand makes a project's container exec-able for a one-shot command.
+func (d *DockerRuntime) startDetached(name string) error {
+	cmd := exec.Command("docker", "start", name)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		if msg := strings.TrimSpace(stderr.String()); msg != "" {
+			return fmt.Errorf("starting container %s: %w: %s", name, err, msg)
+		}
+		return fmt.Errorf("starting container %s: %w", name, err)
+	}
+	return nil
+}
+
+// ExecCommand runs argv once inside the container, starting a stopped container detached first
+// and stopping it again afterwards so the project's container is left as it was found.
+func (d *DockerRuntime) ExecCommand(name, workspacePath string, argv []string) error {
+	// The container Glovebox starts here is stopped exactly once, whether the stop comes from the
+	// interrupt guard or from the normal path at the end. Calling stop() while the guard is already
+	// running it waits for it, so Glovebox never returns while a container it started is still
+	// being brought down.
+	var (
+		stopOnce sync.Once
+		stopErr  error
+	)
+	stop := func() { stopOnce.Do(func() { stopErr = d.stopQuickly(name) }) }
+
+	started := !d.ContainerRunning(name)
+
+	// The interrupt guard is armed before the container is started, so it covers the whole
+	// start -> exec -> stop window. An interrupt that lands while `docker start` is still in flight
+	// stops the container that start is bringing up; arming the guard only after the start had
+	// returned left exactly such a container running.
+	cancelWatch, interrupted := guardStartedContainer(started, stop)
+	defer cancelWatch()
+
+	// interruptedStatus reports the signal Glovebox was interrupted by as a command status, or nil
+	// when this step ended on its own.
+	interruptedStatus := func() error {
+		sig := interrupted()
+		if sig == nil {
+			return nil
+		}
+		return &CommandExitError{Args: argv, Code: signalStatus(sig)}
+	}
+
+	if started {
+		if err := d.startDetached(name); err != nil {
+			cancelWatch()
+			if status := interruptedStatus(); status != nil {
+				// The interrupt is what ended the start, not the daemon. Report the signal, and wait
+				// for the guard's stop of the container that start was bringing up rather than
+				// returning around it.
+				stop()
+				return joinStopErr(status, stopErr)
+			}
+			// `docker start` failed on its own: a container Glovebox did not start is left alone.
+			return err
+		}
+		if !d.ContainerRunning(name) {
+			cancelWatch()
+			if status := interruptedStatus(); status != nil {
+				// The container is already gone because the guard stopped it (the daemon serializes
+				// the stop right after the start it was waiting for), not because its init process
+				// exited on its own.
+				stop()
+				return joinStopErr(status, stopErr)
+			}
+			return fmt.Errorf("%w: %s exited as soon as it was started", ErrContainerNotRunnable, name)
+		}
+	}
+
+	cmd := exec.Command("docker", d.buildExecArgs(name, workspacePath, argv)...)
+	cmd.Stdin = d.io.Stdin
+	cmd.Stdout = d.io.Stdout
+	cmd.Stderr = d.io.Stderr
+
+	// `docker exec` exits with the command's status, so every non-zero code - 125 included - is
+	// the command's own status here.
+	err := execExitError(cmd.Run(), argv)
+
+	// The command is over, so signals belong to the user again before the stop that follows: an
+	// interrupt arriving during that ~1s stop kills Glovebox the way it would any other process
+	// instead of being swallowed into the command's exit status. interrupted() still reports a
+	// signal that arrived while the guard was armed.
+	cancelWatch()
+
+	if sig := interrupted(); sig != nil {
+		// Glovebox stopped the command rather than the command failing on its own. Report the
+		// interrupt as a shell would (130 for Ctrl-C, 143 for SIGTERM) instead of the status of a
+		// child process Glovebox itself tore down.
+		err = interruptedStatus()
+	}
+
+	if started {
+		stop()
+		if stopErr != nil {
+			// Always report a container we started but could not stop.
+			err = errors.Join(err, stopErr)
+		}
+	}
+	return err
+}
+
+// joinStopErr keeps a command status in front while still reporting a container Glovebox started
+// but could not stop.
+func joinStopErr(status error, stopErr error) error {
+	if stopErr == nil {
+		return status
+	}
+	return errors.Join(status, stopErr)
+}
+
+// stopQuickly stops a container that ExecCommand started for a one-shot command. Its init
+// process is the image's idle shell, which does not respond to SIGTERM, so a short grace period
+// keeps the command from waiting out Docker's default 10 second timeout.
+func (d *DockerRuntime) stopQuickly(name string) error {
+	cmd := exec.Command("docker", "container", "stop", "-t", "1", name)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		if msg := strings.TrimSpace(stderr.String()); msg != "" {
+			return fmt.Errorf("stopping container %s: %w: %s", name, err, msg)
+		}
+		return fmt.Errorf("stopping container %s: %w", name, err)
+	}
+	return nil
 }
 
 func (d *DockerRuntime) RunInteractive(cfg RunConfig) error {
@@ -164,7 +367,13 @@ func (d *DockerRuntime) RunInteractive(cfg RunConfig) error {
 	cmd.Stdin = d.io.Stdin
 	cmd.Stdout = d.io.Stdout
 	cmd.Stderr = d.io.Stderr
-	return d.normalizeExitError(cmd.Run())
+
+	err := cmd.Run()
+	if len(cfg.Command) > 0 {
+		// A one-shot command: its exit status is the caller's to report.
+		return runCLIExitError(err, cfg.Command)
+	}
+	return d.normalizeExitError(err)
 }
 
 func (d *DockerRuntime) StartInteractive(name string) error {

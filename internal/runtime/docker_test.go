@@ -1,9 +1,16 @@
 package runtime
 
 import (
+	"bytes"
 	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"os/signal"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 )
 
 func TestDockerRuntime_IDAndName(t *testing.T) {
@@ -255,6 +262,7 @@ func TestDockerRuntime_buildRunArgs(t *testing.T) {
 		})
 
 		argsStr := strings.Join(args, " ")
+		// An interactive run always gets a pseudo-TTY, whether Glovebox is at a terminal or not.
 		for _, want := range []string{
 			"run", "-it",
 			"--name my-container",
@@ -270,6 +278,32 @@ func TestDockerRuntime_buildRunArgs(t *testing.T) {
 		// Image should be last
 		if args[len(args)-1] != "my-image:latest" {
 			t.Errorf("expected image as last arg, got %q", args[len(args)-1])
+		}
+	})
+
+	t.Run("only a run carrying a command is terminal-aware", func(t *testing.T) {
+		args := rt.buildRunArgs(RunConfig{
+			ContainerName: "test",
+			ImageName:     "test:latest",
+			HostPath:      "/path",
+			WorkspacePath: "/workspace",
+			Command:       []string{"make", "test"},
+		})
+		// Stdio{} is not a terminal, so `docker run` must not be given a -t it would refuse.
+		if args[1] != "-i" {
+			t.Errorf("expected -i for a command run without a terminal, got %v", args)
+		}
+		if ttyIO := (Stdio{Stdin: os.Stdin, Stdout: os.Stdout, Stderr: os.Stderr}); TTYRequested(ttyIO) {
+			args := NewDocker(ttyIO).buildRunArgs(RunConfig{
+				ContainerName: "test",
+				ImageName:     "test:latest",
+				HostPath:      "/path",
+				WorkspacePath: "/workspace",
+				Command:       []string{"make", "test"},
+			})
+			if args[1] != "-it" {
+				t.Errorf("expected -it for a command run at a terminal, got %v", args)
+			}
 		}
 	})
 
@@ -484,4 +518,924 @@ func TestDockerRuntime_parseContainerListOutput(t *testing.T) {
 			t.Errorf("got %+v, want %+v", got[0], want)
 		}
 	})
+}
+
+func TestDockerRuntime_runArgs(t *testing.T) {
+	t.Run("pseudo-TTY only when attached to a terminal", func(t *testing.T) {
+		if got := dockerRunArgs(ttyFlag(true), RunConfig{ContainerName: "c", ImageName: "img:1"}); got[1] != "-it" {
+			t.Errorf("at a terminal expected -it, got %q", got[1])
+		}
+		if got := dockerRunArgs(ttyFlag(false), RunConfig{ContainerName: "c", ImageName: "img:1"}); got[1] != "-i" {
+			t.Errorf("without a terminal expected -i, got %q", got[1])
+		}
+		if TTYRequested(Stdio{}) {
+			t.Error("Stdio{} should not be considered a terminal")
+		}
+	})
+
+	t.Run("command argv follows the image verbatim", func(t *testing.T) {
+		args := dockerRunArgs("-it", RunConfig{
+			ContainerName: "c",
+			ImageName:     "img:1",
+			Command:       []string{"claude", "-c", "Do the thing", "--verbose"},
+		})
+		want := []string{"claude", "-c", "Do the thing", "--verbose"}
+		if len(args) < len(want) {
+			t.Fatalf("argv missing from args: %v", args)
+		}
+		got := args[len(args)-len(want):]
+		for i := range want {
+			if got[i] != want[i] {
+				t.Errorf("argv[%d] = %q, want %q (full args: %v)", i, got[i], want[i], args)
+			}
+		}
+		if args[len(args)-len(want)-1] != "img:1" {
+			t.Errorf("argv should come directly after the image, got: %v", args)
+		}
+	})
+}
+
+func TestDockerRuntime_execArgs(t *testing.T) {
+	t.Run("workspace path and tty flag", func(t *testing.T) {
+		got := dockerExecArgs("-it", "glovebox-app-12345678", "/app", []string{"claude", "-c", "Do the thing"})
+		want := []string{"exec", "-it", "-w", "/app", "glovebox-app-12345678", "claude", "-c", "Do the thing"}
+		if strings.Join(got, "\x00") != strings.Join(want, "\x00") {
+			t.Errorf("got %q, want %q", got, want)
+		}
+	})
+
+	t.Run("no workspace path", func(t *testing.T) {
+		got := dockerExecArgs("-i", "glovebox-app-12345678", "", []string{"ls", "-la"})
+		want := []string{"exec", "-i", "glovebox-app-12345678", "ls", "-la"}
+		if strings.Join(got, "\x00") != strings.Join(want, "\x00") {
+			t.Errorf("got %q, want %q", got, want)
+		}
+	})
+
+	t.Run("buildExecArgs follows the session's terminal state", func(t *testing.T) {
+		got := NewDocker(Stdio{}).buildExecArgs("c", "/app", []string{"echo", "hi"})
+		if got[1] != "-i" {
+			t.Errorf("expected -i without a terminal, got %v", got)
+		}
+	})
+}
+
+func TestDockerRuntime_AsCommandRunner(t *testing.T) {
+	if _, ok := AsCommandRunner(NewDocker(Stdio{})); !ok {
+		t.Error("DockerRuntime should implement CommandRunner")
+	}
+}
+
+// TestDockerRuntime_BuildImage_buildOutput covers Stdio.Build: the image-build log must not land
+// on the stream a one-shot command's output is carried on, and must still reach Stdout when no
+// Build stream was given (every non-command path, including a plain `glovebox build`).
+func TestDockerRuntime_BuildImage_buildOutput(t *testing.T) {
+	// Prints the build log on stdout and a CLI warning on stderr, like `docker build` does.
+	buildCLI := `case "$1" in
+  build) printf 'Sending build context\nStep 1/2 : FROM alpine\nSuccessfully tagged glovebox:base\n'; printf 'deprecation warning\n' >&2; exit 0;;
+esac
+exit 0`
+
+	t.Run("the build log goes to Stdio.Build when one is given", func(t *testing.T) {
+		withFakeCLIScript(t, "docker", buildCLI)
+
+		var stdout, build, stderr bytes.Buffer
+		err := NewDocker(Stdio{Stdout: &stdout, Stderr: &stderr, Build: &build}).
+			BuildImage("/tmp/Dockerfile", "/ctx", "glovebox:base")
+		if err != nil {
+			t.Fatalf("BuildImage: %v", err)
+		}
+
+		if !strings.Contains(build.String(), "Step 1/2 : FROM alpine") {
+			t.Errorf("Stdio.Build = %q, want the build log", build.String())
+		}
+		if stdout.Len() != 0 {
+			t.Errorf("Stdout = %q, want it free of the build log for the command's own output", stdout.String())
+		}
+		if !strings.Contains(stderr.String(), "deprecation warning") {
+			t.Errorf("Stderr = %q, want the CLI's stderr", stderr.String())
+		}
+	})
+
+	t.Run("the build log falls back to Stdout when Build is nil", func(t *testing.T) {
+		withFakeCLIScript(t, "docker", buildCLI)
+
+		var stdout, stderr bytes.Buffer
+		if err := NewDocker(Stdio{Stdout: &stdout, Stderr: &stderr}).BuildImage("/tmp/Dockerfile", "/ctx", "glovebox:base"); err != nil {
+			t.Fatalf("BuildImage: %v", err)
+		}
+		if !strings.Contains(stdout.String(), "Step 1/2 : FROM alpine") {
+			t.Errorf("Stdout = %q, want the build log where it has always gone", stdout.String())
+		}
+		if !strings.Contains(stderr.String(), "deprecation warning") {
+			t.Errorf("Stderr = %q, want the CLI's stderr", stderr.String())
+		}
+	})
+
+	// Stdio.Build is for image builds only: container output still belongs on Stdout.
+	t.Run("container output is never routed to Stdio.Build", func(t *testing.T) {
+		withFakeCLIScript(t, "docker", `case "$1" in
+  container) echo true; exit 0;;
+  exec) printf 'command output\n'; exit 0;;
+  run) printf 'init process output\n'; exit 0;;
+esac
+exit 0`)
+
+		var stdout, build bytes.Buffer
+		rt := NewDocker(Stdio{Stdout: &stdout, Stderr: &bytes.Buffer{}, Build: &build})
+
+		if err := rt.ExecCommand("glovebox-app-12345678", "/app", []string{"make"}); err != nil {
+			t.Fatalf("ExecCommand: %v", err)
+		}
+		if err := rt.RunInteractive(RunConfig{ContainerName: "c", ImageName: "img:1"}); err != nil {
+			t.Fatalf("RunInteractive: %v", err)
+		}
+
+		got := stdout.String()
+		if !strings.Contains(got, "command output") || !strings.Contains(got, "init process output") {
+			t.Errorf("Stdout = %q, want the container's output", got)
+		}
+		if build.Len() != 0 {
+			t.Errorf("Stdio.Build = %q, want it reserved for image builds", build.String())
+		}
+	})
+}
+
+func TestDockerRuntime_CreateDetached(t *testing.T) {
+	logPath := withFakeCLIScript(t, "docker", "exit 0")
+
+	rt := NewDocker(Stdio{})
+	err := rt.CreateDetached(RunConfig{
+		ContainerName: "glovebox-app-12345678",
+		ImageName:     "glovebox:base",
+		HostPath:      "/home/user/app",
+		WorkspacePath: "/app",
+		Hostname:      "glovebox",
+		Env:           map[string]string{"FOO": "bar"},
+		Labels:        map[string]string{"glovebox.passthrough_env": "FOO"},
+		Command:       []string{"should", "not", "run"},
+	})
+	if err != nil {
+		t.Fatalf("CreateDetached: %v", err)
+	}
+
+	calls := fakeCLICalls(t, logPath)
+	if len(calls) != 1 {
+		t.Fatalf("expected exactly one docker call, got %q", calls)
+	}
+	call := calls[0]
+	if !strings.HasPrefix(call, "create -it ") {
+		t.Errorf("expected 'create -it ...' (a recorded TTY keeps the container alive when started detached), got: %s", call)
+	}
+	for _, want := range []string{"--name glovebox-app-12345678", "-v /home/user/app:/app", "-w /app", "--hostname glovebox", "-e FOO=bar", "--label glovebox.passthrough_env=FOO", "glovebox:base"} {
+		if !strings.Contains(call, want) {
+			t.Errorf("expected %q in %q", want, call)
+		}
+	}
+	if strings.Contains(call, "should not run") {
+		t.Errorf("CreateDetached must not run a command; the container keeps the image's default process: %s", call)
+	}
+}
+
+// TestDockerRuntime_CreateDetachedInterrupted documents the one window the interrupt guard does
+// not cover: `docker create` never starts a container, so being interrupted while creating leaves
+// a created-but-never-started container, and stopping is not asked for. That container is safe to
+// leave - a later `glovebox run` reuses it - and a container Glovebox never started is never
+// stopped.
+func TestDockerRuntime_CreateDetachedInterrupted(t *testing.T) {
+	logPath := withFakeCLIScript(t, "docker", `case "$1" in
+  create) touch "$FAKE_CLI_LOG.created"; sleep 2; exit 0;;
+  container)
+    if [ "$2" = stop ]; then printf 'stop-called\n' >> "$FAKE_CLI_LOG"; fi
+    echo false
+    exit 0;;
+esac
+exit 0`)
+	catchSignalForTest(t, syscall.SIGTERM)
+
+	done := make(chan error, 1)
+	go func() {
+		done <- NewDocker(Stdio{}).CreateDetached(RunConfig{
+			ContainerName: "glovebox-app-12345678",
+			ImageName:     "glovebox:base",
+			HostPath:      "/home/user/app",
+			WorkspacePath: "/app",
+		})
+	}()
+
+	waitForFakeCLILog(t, logPath, "create -it ")
+	if err := syscall.Kill(os.Getpid(), syscall.SIGTERM); err != nil {
+		t.Fatalf("sending SIGTERM: %v", err)
+	}
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("CreateDetached: %v", err)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatalf("CreateDetached never returned: %q", fakeCLICalls(t, logPath))
+	}
+
+	for _, call := range fakeCLICalls(t, logPath) {
+		if strings.Contains(call, "stop") {
+			t.Errorf("CreateDetached stopped a container it never started: %q", call)
+		}
+	}
+}
+
+func TestDockerRuntime_ExecCommand(t *testing.T) {
+	running := `case "$1" in
+  container) echo true; exit 0;;
+  exec) exit 7;;
+esac
+exit 0`
+
+	t.Run("running container is exec'd into and left running", func(t *testing.T) {
+		logPath := withFakeCLIScript(t, "docker", running)
+
+		err := NewDocker(Stdio{}).ExecCommand("glovebox-app-12345678", "/app", []string{"make", "test"})
+
+		var status *CommandExitError
+		if !errors.As(err, &status) {
+			t.Fatalf("expected CommandExitError, got %v", err)
+		}
+		if status.Code != 7 {
+			t.Errorf("Code = %d, want 7", status.Code)
+		}
+		if !strings.Contains(status.Error(), `"make" "test"`) {
+			t.Errorf("error should name the command: %v", status)
+		}
+
+		calls := fakeCLICalls(t, logPath)
+		want := []string{
+			"container inspect -f {{.State.Running}} glovebox-app-12345678",
+			"exec -i -w /app glovebox-app-12345678 make test",
+		}
+		if len(calls) != len(want) {
+			t.Fatalf("calls = %q, want %q", calls, want)
+		}
+		for i := range want {
+			if calls[i] != want[i] {
+				t.Errorf("call[%d] = %q, want %q", i, calls[i], want[i])
+			}
+		}
+	})
+
+	// A fake daemon that tracks whether the container is running, like Docker does: a stopped
+	// container only becomes running when it is started, and detaches again on stop.
+	stopped := `state="$FAKE_CLI_LOG.state"
+case "$1" in
+  container)
+    if [ "$2" = inspect ]; then
+      if [ -f "$state" ]; then echo true; else echo false; fi
+    elif [ "$2" = stop ]; then
+      rm -f "$state"
+    fi
+    exit 0;;
+  start)
+    touch "$state"
+    exit 0;;
+  exec) exit 0;;
+esac
+exit 0`
+
+	t.Run("stopped container is started detached and stopped again", func(t *testing.T) {
+		logPath := withFakeCLIScript(t, "docker", stopped)
+
+		if err := NewDocker(Stdio{}).ExecCommand("glovebox-app-12345678", "/app", []string{"ls", "-la"}); err != nil {
+			t.Fatalf("ExecCommand: %v", err)
+		}
+
+		calls := fakeCLICalls(t, logPath)
+		want := []string{
+			"container inspect -f {{.State.Running}} glovebox-app-12345678",
+			"start glovebox-app-12345678",
+			"container inspect -f {{.State.Running}} glovebox-app-12345678",
+			"exec -i -w /app glovebox-app-12345678 ls -la",
+			"container stop -t 1 glovebox-app-12345678",
+		}
+		if len(calls) != len(want) {
+			t.Fatalf("calls = %q, want %q", calls, want)
+		}
+		for i := range want {
+			if calls[i] != want[i] {
+				t.Errorf("call[%d] = %q, want %q", i, calls[i], want[i])
+			}
+		}
+	})
+
+	t.Run("container that dies on detached start is reported", func(t *testing.T) {
+		withFakeCLIScript(t, "docker", `case "$1" in
+  container) echo false; exit 0;;
+  start) exit 0;;
+esac
+exit 0`)
+
+		err := NewDocker(Stdio{}).ExecCommand("glovebox-app-12345678", "/app", []string{"make"})
+		if !errors.Is(err, ErrContainerNotRunnable) {
+			t.Errorf("expected ErrContainerNotRunnable, got %v", err)
+		}
+	})
+
+	t.Run("command failure is a status, not a runtime error", func(t *testing.T) {
+		withFakeCLIScript(t, "docker", `case "$1" in
+  container) echo true; exit 0;;
+  exec) exit 127;;
+esac
+exit 0`)
+
+		err := NewDocker(Stdio{}).ExecCommand("c", "/app", []string{"no-such-tool"})
+		var status *CommandExitError
+		if !errors.As(err, &status) {
+			t.Fatalf("expected CommandExitError, got %v", err)
+		}
+		if status.Code != 127 {
+			t.Errorf("Code = %d, want 127", status.Code)
+		}
+	})
+
+	t.Run("exit 125 from an exec is the command's own status", func(t *testing.T) {
+		withFakeCLIScript(t, "docker", `case "$1" in
+  container) echo true; exit 0;;
+  exec) exit 125;;
+esac
+exit 0`)
+
+		// Unlike `docker run`, `docker exec` has already accepted the container, so a non-zero
+		// exit can only be the command's: 125 must be mirrored, not reported as a CLI failure.
+		err := NewDocker(Stdio{}).ExecCommand("c", "/app", []string{"make"})
+		var status *CommandExitError
+		if !errors.As(err, &status) {
+			t.Fatalf("expected CommandExitError{125}, got %v", err)
+		}
+		if status.Code != 125 {
+			t.Errorf("Code = %d, want 125", status.Code)
+		}
+		if !strings.Contains(status.Error(), `"make"`) {
+			t.Errorf("error should name the command: %v", status)
+		}
+	})
+
+	// An interrupted Glovebox must not leave a container it started for the command running with
+	// the command still alive inside it.
+	interrupted := `state="$FAKE_CLI_LOG.state"
+exec_running="$FAKE_CLI_LOG.exec-running"
+case "$1" in
+  container)
+    if [ "$2" = inspect ]; then
+      if [ -f "$state" ]; then echo true; else echo false; fi
+    elif [ "$2" = stop ]; then
+      # Give the exec a moment to mark itself as running, so this call can report whether the
+      # stop really happened while the command was still in flight.
+      i=0
+      while [ ! -f "$exec_running" ] && [ $i -lt 20 ]; do sleep 0.1; i=$((i+1)); done
+      if [ -f "$exec_running" ]; then printf 'stopped-while-exec-running\n' >> "$FAKE_CLI_LOG"; fi
+      rm -f "$state"
+    fi
+    exit 0;;
+  start) touch "$state"; exit 0;;
+  exec) touch "$exec_running"; sleep 2; rm -f "$exec_running"; exit 0;;
+esac
+exit 0`
+
+	// The interrupt guard covers the whole start -> exec -> stop window, including the moment when
+	// `docker start` is still in flight: the container Glovebox was bringing up must go down again.
+	interruptedStart := `state="$FAKE_CLI_LOG.state"
+start_running="$FAKE_CLI_LOG.start-running"
+stop_requested="$FAKE_CLI_LOG.stop-requested"
+case "$1" in
+  container)
+    if [ "$2" = inspect ]; then
+      if [ -f "$state" ]; then echo true; else echo false; fi
+    elif [ "$2" = stop ]; then
+      # Let the start mark itself as in flight first, so this call can report whether the stop
+      # really arrived while it was running.
+      i=0
+      while [ ! -f "$start_running" ] && [ $i -lt 40 ]; do sleep 0.05; i=$((i+1)); done
+      if [ -f "$start_running" ]; then printf 'stopped-while-start-running\n' >> "$FAKE_CLI_LOG"; fi
+      touch "$stop_requested"
+      rm -f "$state"
+    fi
+    exit 0;;
+  start)
+    # A start that is stopped half way through, like docker start on a container that is being
+    # brought down again: it gives up once the stop has been asked for, and leaves no state.
+    touch "$start_running"
+    i=0
+    while [ ! -f "$stop_requested" ] && [ $i -lt 60 ]; do sleep 0.1; i=$((i+1)); done
+    rm -f "$start_running"
+    if [ -f "$stop_requested" ]; then exit 1; fi
+    touch "$state"
+    exit 0;;
+  exec) exit 0;;
+esac
+exit 0`
+
+	t.Run("an interrupt while the container is starting still stops it exactly once", func(t *testing.T) {
+		logPath := withFakeCLIScript(t, "docker", interruptedStart)
+		catchSignalForTest(t, syscall.SIGTERM)
+
+		done := make(chan error, 1)
+		go func() {
+			done <- NewDocker(Stdio{}).ExecCommand("glovebox-app-12345678", "/app", []string{"make"})
+		}()
+
+		// Interrupt while `docker start` is in flight, before the command has even been exec'd.
+		waitForFakeCLILog(t, logPath, "start glovebox-app-12345678")
+		if err := syscall.Kill(os.Getpid(), syscall.SIGTERM); err != nil {
+			t.Fatalf("sending SIGTERM: %v", err)
+		}
+
+		select {
+		case err := <-done:
+			var status *CommandExitError
+			if !errors.As(err, &status) {
+				t.Fatalf("ExecCommand after an interrupt during the start = %v, want a CommandExitError", err)
+			}
+			if status.Code != 128+int(syscall.SIGTERM) {
+				t.Errorf("exit status = %d, want %d", status.Code, 128+int(syscall.SIGTERM))
+			}
+		case <-time.After(20 * time.Second):
+			t.Fatalf("ExecCommand never returned after the container was stopped: %q", fakeCLICalls(t, logPath))
+		}
+
+		calls := fakeCLICalls(t, logPath)
+		want := []string{
+			"container inspect -f {{.State.Running}} glovebox-app-12345678",
+			"start glovebox-app-12345678",
+			// The container is stopped exactly once, and the command is never exec'd into.
+			"container stop -t 1 glovebox-app-12345678",
+			// Recorded by the fake CLI: the stop arrived while the start was still running.
+			"stopped-while-start-running",
+		}
+		if len(calls) != len(want) {
+			t.Fatalf("calls = %q, want %q", calls, want)
+		}
+		for i := range want {
+			if calls[i] != want[i] {
+				t.Errorf("call[%d] = %q, want %q", i, calls[i], want[i])
+			}
+		}
+	})
+
+	// The same window seen the other way round, which is what a real daemon does: it serializes the
+	// stop after the start it was waiting for, so `docker start` reports success and the container
+	// is already down by the time ExecCommand looks at it. That is an interrupted run, not a
+	// container whose init process exited on its own.
+	t.Run("an interrupt whose stop lands during the start is not a not-runnable container", func(t *testing.T) {
+		serializedStart := `state="$FAKE_CLI_LOG.state"
+start_running="$FAKE_CLI_LOG.start-running"
+stop_requested="$FAKE_CLI_LOG.stop-requested"
+case "$1" in
+  container)
+    if [ "$2" = inspect ]; then
+      if [ -f "$state" ]; then echo true; else echo false; fi
+    elif [ "$2" = stop ]; then
+      # Let the start mark itself as in flight first, so this call can report whether the stop
+      # really arrived while it was running.
+      i=0
+      while [ ! -f "$start_running" ] && [ $i -lt 40 ]; do sleep 0.05; i=$((i+1)); done
+      if [ -f "$start_running" ]; then printf 'stopped-while-start-running\n' >> "$FAKE_CLI_LOG"; fi
+      touch "$stop_requested"
+      rm -f "$state"
+    fi
+    exit 0;;
+  start)
+    # The container comes up and the start call finishes; the guard's stop, serialized after it,
+    # takes it back down before ExecCommand inspects it again.
+    touch "$state"; touch "$start_running"
+    i=0
+    while [ ! -f "$stop_requested" ] && [ $i -lt 60 ]; do sleep 0.1; i=$((i+1)); done
+    rm -f "$start_running"
+    exit 0;;
+  exec) exit 0;;
+esac
+exit 0`
+
+		logPath := withFakeCLIScript(t, "docker", serializedStart)
+		catchSignalForTest(t, syscall.SIGTERM)
+
+		done := make(chan error, 1)
+		go func() {
+			done <- NewDocker(Stdio{}).ExecCommand("glovebox-app-12345678", "/app", []string{"make"})
+		}()
+
+		waitForFakeCLILog(t, logPath, "start glovebox-app-12345678")
+		if err := syscall.Kill(os.Getpid(), syscall.SIGTERM); err != nil {
+			t.Fatalf("sending SIGTERM: %v", err)
+		}
+
+		select {
+		case err := <-done:
+			if errors.Is(err, ErrContainerNotRunnable) {
+				t.Fatalf("an interrupted start was reported as a container that cannot run: %v", err)
+			}
+			var status *CommandExitError
+			if !errors.As(err, &status) {
+				t.Fatalf("ExecCommand after an interrupt during the start = %v, want a CommandExitError", err)
+			}
+			if status.Code != 128+int(syscall.SIGTERM) {
+				t.Errorf("exit status = %d, want %d", status.Code, 128+int(syscall.SIGTERM))
+			}
+		case <-time.After(20 * time.Second):
+			t.Fatalf("ExecCommand never returned after the container was stopped: %q", fakeCLICalls(t, logPath))
+		}
+
+		calls := fakeCLICalls(t, logPath)
+		want := []string{
+			"container inspect -f {{.State.Running}} glovebox-app-12345678",
+			"start glovebox-app-12345678",
+			"container stop -t 1 glovebox-app-12345678",
+			"stopped-while-start-running",
+			// The inspect that finds the container already stopped. No exec is ever attempted.
+			"container inspect -f {{.State.Running}} glovebox-app-12345678",
+		}
+		if len(calls) != len(want) {
+			t.Fatalf("calls = %q, want %q", calls, want)
+		}
+		for i := range want {
+			if calls[i] != want[i] {
+				t.Errorf("call[%d] = %q, want %q", i, calls[i], want[i])
+			}
+		}
+	})
+
+	// The same window for a brand-new container: CreateDetached creates it, ExecCommand starts it,
+	// and an interrupt in that start must still stop the container. A container CreateDetached only
+	// ever created (never started) is left in place for a later `glovebox run` to reuse.
+	t.Run("an interrupt during the start of a freshly created container stops it", func(t *testing.T) {
+		createAndStart := strings.Replace(interruptedStart, "  exec) exit 0;;",
+			"  create) touch \"$FAKE_CLI_LOG.created\"; exit 0;;\n  exec) exit 0;;", 1)
+		logPath := withFakeCLIScript(t, "docker", createAndStart)
+		catchSignalForTest(t, syscall.SIGTERM)
+
+		rt := NewDocker(Stdio{})
+		if err := rt.CreateDetached(RunConfig{
+			ContainerName: "glovebox-app-12345678",
+			ImageName:     "glovebox:base",
+			HostPath:      "/home/user/app",
+			WorkspacePath: "/app",
+		}); err != nil {
+			t.Fatalf("CreateDetached: %v", err)
+		}
+
+		done := make(chan error, 1)
+		go func() {
+			done <- rt.ExecCommand("glovebox-app-12345678", "/app", []string{"make"})
+		}()
+
+		waitForFakeCLILog(t, logPath, "start glovebox-app-12345678")
+		if err := syscall.Kill(os.Getpid(), syscall.SIGTERM); err != nil {
+			t.Fatalf("sending SIGTERM: %v", err)
+		}
+
+		select {
+		case err := <-done:
+			var status *CommandExitError
+			if !errors.As(err, &status) {
+				t.Fatalf("ExecCommand after an interrupt during the start = %v, want a CommandExitError", err)
+			}
+			if status.Code != 128+int(syscall.SIGTERM) {
+				t.Errorf("exit status = %d, want %d", status.Code, 128+int(syscall.SIGTERM))
+			}
+		case <-time.After(20 * time.Second):
+			t.Fatalf("ExecCommand never returned after the container was stopped: %q", fakeCLICalls(t, logPath))
+		}
+
+		calls := fakeCLICalls(t, logPath)
+		if len(calls) < 4 || calls[0] != "create -it --name glovebox-app-12345678 -v /home/user/app:/app -w /app glovebox:base" {
+			t.Fatalf("calls = %q, want the created container to be started and stopped", calls)
+		}
+		stops := 0
+		for _, call := range calls {
+			if strings.HasPrefix(call, "container stop -t 1 ") {
+				stops++
+			}
+		}
+		if stops != 1 {
+			t.Errorf("container stop calls = %d, want exactly 1: %q", stops, calls)
+		}
+	})
+
+	t.Run("an interrupted exec still stops the container it started", func(t *testing.T) {
+		logPath := withFakeCLIScript(t, "docker", interrupted)
+		catchSignalForTest(t, syscall.SIGTERM)
+
+		done := make(chan error, 1)
+		go func() {
+			done <- NewDocker(Stdio{}).ExecCommand("glovebox-app-12345678", "/app", []string{"make"})
+		}()
+
+		// Interrupt Glovebox while the command is running, the way Ctrl-C or a CI timeout does.
+		waitForFakeCLILog(t, logPath, "exec -i -w /app glovebox-app-12345678 make")
+		if err := syscall.Kill(os.Getpid(), syscall.SIGTERM); err != nil {
+			t.Fatalf("sending SIGTERM: %v", err)
+		}
+
+		select {
+		case err := <-done:
+			// Glovebox stopped the command, so it reports the interrupt (128 + SIGTERM) rather
+			// than the status of the exec session it tore down.
+			var status *CommandExitError
+			if !errors.As(err, &status) {
+				t.Fatalf("ExecCommand after the interrupt = %v, want a CommandExitError", err)
+			}
+			if status.Code != 128+int(syscall.SIGTERM) {
+				t.Errorf("exit status after the interrupt = %d, want %d", status.Code, 128+int(syscall.SIGTERM))
+			}
+		case <-time.After(20 * time.Second):
+			t.Fatalf("ExecCommand never returned after the container was stopped: %q", fakeCLICalls(t, logPath))
+		}
+
+		calls := fakeCLICalls(t, logPath)
+		want := []string{
+			"container inspect -f {{.State.Running}} glovebox-app-12345678",
+			"start glovebox-app-12345678",
+			"container inspect -f {{.State.Running}} glovebox-app-12345678",
+			"exec -i -w /app glovebox-app-12345678 make",
+			"container stop -t 1 glovebox-app-12345678",
+			// Recorded by the fake CLI itself: the container was stopped while the exec was still
+			// running, and only once.
+			"stopped-while-exec-running",
+		}
+		if len(calls) != len(want) {
+			t.Fatalf("calls = %q, want %q", calls, want)
+		}
+		for i := range want {
+			if calls[i] != want[i] {
+				t.Errorf("call[%d] = %q, want %q", i, calls[i], want[i])
+			}
+		}
+	})
+}
+
+// catchSignalForTest keeps a signal the test sends to its own process from killing the test
+// binary, without stopping the code under test from receiving it: Go delivers a signal to every
+// channel subscribed to it.
+func catchSignalForTest(t *testing.T, sig os.Signal) {
+	t.Helper()
+
+	ch := make(chan os.Signal, 1)
+	signal.Notify(ch, sig)
+	t.Cleanup(func() { signal.Stop(ch) })
+}
+
+func TestStopOnSignal(t *testing.T) {
+	t.Run("interrupting Glovebox runs the stop function", func(t *testing.T) {
+		stopped := make(chan struct{}, 1)
+		cancel, interrupted := stopOnSignal(func(sig os.Signal) { stopped <- struct{}{} })
+		defer cancel()
+
+		catchSignalForTest(t, syscall.SIGTERM)
+		if err := syscall.Kill(os.Getpid(), syscall.SIGTERM); err != nil {
+			t.Fatalf("sending SIGTERM: %v", err)
+		}
+
+		select {
+		case <-stopped:
+		case <-time.After(5 * time.Second):
+			t.Fatal("the stop function was not called after SIGTERM")
+		}
+		if got := interrupted(); got != syscall.SIGTERM {
+			t.Errorf("interrupted() = %v, want SIGTERM", got)
+		}
+	})
+
+	t.Run("cancel is safe to call twice", func(t *testing.T) {
+		cancel, notInterrupted := stopOnSignal(func(os.Signal) { t.Error("stop should not run without an interrupt") })
+		cancel()
+		cancel()
+		if got := notInterrupted(); got != nil {
+			t.Errorf("interrupted() = %v, want nil", got)
+		}
+	})
+}
+
+// TestStopOnSignalCancelReleasesTheSignal re-runs itself in a child process: the child registers
+// stopOnSignal, cancels it, and is then sent a SIGTERM that nothing is listening for. The signal's
+// default disposition must still apply (the child dies) instead of a leaked handler swallowing it.
+func TestStopOnSignalCancelReleasesTheSignal(t *testing.T) {
+	const childEnv = "GLOVEBOX_STOP_ON_SIGNAL_CHILD"
+
+	if os.Getenv(childEnv) != "" {
+		// Child. Reaching the print below means the cancelled handler swallowed the signal.
+		cancel, _ := stopOnSignal(func(os.Signal) {})
+		cancel()
+		if err := syscall.Kill(os.Getpid(), syscall.SIGTERM); err != nil {
+			fmt.Fprintf(os.Stderr, "child: sending SIGTERM: %v\n", err)
+			os.Exit(2)
+		}
+		time.Sleep(3 * time.Second)
+		fmt.Println("swallowed-the-signal")
+		return
+	}
+
+	cmd := exec.Command(os.Args[0], "-test.run=TestStopOnSignalCancelReleasesTheSignal$")
+	cmd.Env = append(os.Environ(), childEnv+"=1")
+	out, err := cmd.CombinedOutput()
+	if bytes.Contains(out, []byte("swallowed-the-signal")) {
+		t.Errorf("the cancelled handler swallowed the next SIGTERM: %s", out)
+	}
+	if err == nil {
+		t.Errorf("the child survived a SIGTERM nothing was listening for: %s", out)
+	}
+}
+
+func TestDockerRuntime_RunInteractive_commandStatus(t *testing.T) {
+	withFakeCLIScript(t, "docker", "exit 3")
+
+	t.Run("one-shot command reports its exit status", func(t *testing.T) {
+		err := NewDocker(Stdio{}).RunInteractive(RunConfig{
+			ContainerName: "c",
+			ImageName:     "img:1",
+			Command:       []string{"make", "test"},
+		})
+		var status *CommandExitError
+		if !errors.As(err, &status) {
+			t.Fatalf("expected CommandExitError, got %v", err)
+		}
+		if status.Code != 3 {
+			t.Errorf("Code = %d, want 3", status.Code)
+		}
+		if !strings.Contains(status.Error(), `"make" "test"`) {
+			t.Errorf("error should quote the command argv: %v", status)
+		}
+	})
+
+	t.Run("interactive run keeps its existing exit handling", func(t *testing.T) {
+		if err := NewDocker(Stdio{}).RunInteractive(RunConfig{ContainerName: "c", ImageName: "img:1"}); err != nil {
+			t.Errorf("expected the interactive path to keep normalizing exit codes, got %v", err)
+		}
+	})
+
+	t.Run("the CLI's own failures are not the command's status", func(t *testing.T) {
+		withFakeCLIScript(t, "docker", "echo 'docker: Error response from daemon: No such image: img:1' >&2; exit 125")
+
+		err := NewDocker(Stdio{}).RunInteractive(RunConfig{
+			ContainerName: "c",
+			ImageName:     "img:1",
+			Command:       []string{"make", "test"},
+		})
+		var status *CommandExitError
+		if errors.As(err, &status) {
+			t.Errorf("exit 125 is the CLI's own failure and must not look like a command status: %v", err)
+		}
+		if err == nil {
+			t.Error("expected an error")
+		}
+	})
+}
+
+// TestDockerRuntime_CommandLifecycle exercises create/start/exec/stop against a live Docker
+// daemon, including the two behaviors the fake CLI cannot prove: a TTY-enabled container stays
+// alive when started detached, and `docker exec` stops parsing its own flags at the container
+// name so the command's options reach the container. Opt-in because it needs a daemon:
+//
+//	GLOVEBOX_TEST_DOCKER=1 go test ./internal/runtime/ -run CommandLifecycle
+func TestDockerRuntime_CommandLifecycle(t *testing.T) {
+	if os.Getenv("GLOVEBOX_TEST_DOCKER") == "" {
+		t.Skip("set GLOVEBOX_TEST_DOCKER=1 to run against a live Docker daemon")
+	}
+
+	image := os.Getenv("GLOVEBOX_TEST_DOCKER_IMAGE")
+	if image == "" {
+		image = "alpine:3.20"
+	}
+	name := fmt.Sprintf("glovebox-test-%d", os.Getpid())
+	hostDir := t.TempDir()
+
+	rt := NewDocker(Stdio{})
+	t.Cleanup(func() {
+		_ = exec.Command("docker", "rm", "-f", name).Run()
+	})
+
+	cfg := RunConfig{
+		ContainerName: name,
+		ImageName:     image,
+		HostPath:      hostDir,
+		WorkspacePath: "/app",
+		Hostname:      "glovebox",
+		Env:           map[string]string{"GLOVEBOX_TEST": "yes"},
+	}
+	if err := rt.CreateDetached(cfg); err != nil {
+		t.Fatalf("CreateDetached: %v", err)
+	}
+
+	// A quoted argument with spaces and the command's own flags must survive intact, and the
+	// workspace/env from creation must be in effect.
+	var out bytes.Buffer
+	rtOut := NewDocker(Stdio{Stdout: &out, Stderr: &out})
+	if err := rtOut.ExecCommand(name, "/app", []string{"/bin/sh", "-c", `printf '%s|%s|%s\n' "$PWD" "$GLOVEBOX_TEST" "a b"`}); err != nil {
+		t.Fatalf("ExecCommand on the created container: %v: %s", err, out.String())
+	}
+	if got := strings.TrimSpace(out.String()); got != "/app|yes|a b" {
+		t.Errorf("container defaults = %q, want \"/app|yes|a b\"", got)
+	}
+	if rt.ContainerRunning(name) {
+		t.Error("ExecCommand should leave a container it started stopped")
+	}
+
+	out.Reset()
+	// With `sh -c script arg0 arg1`, arg0 becomes $0 and arg1 becomes $1: printing both proves the
+	// argv reached the container intact - "one two" is a single argument, and nothing re-split or
+	// re-quoted it.
+	if err := rtOut.ExecCommand(name, "/app", []string{"/bin/sh", "-c", `printf 'n=%s zero=%s one=%s\n' "$#" "$0" "$1"`, "one two", "three"}); err != nil {
+		t.Fatalf("ExecCommand: %v", err)
+	}
+	if got := strings.TrimSpace(out.String()); got != "n=1 zero=one two one=three" {
+		t.Errorf("argv arrived as %q, want \"n=1 zero=one two one=three\"", got)
+	}
+
+	// Starting again and running a failing command reports the command's status.
+	err := rt.ExecCommand(name, "/app", []string{"/bin/sh", "-c", "exit 9"})
+	var status *CommandExitError
+	if !errors.As(err, &status) {
+		t.Fatalf("expected CommandExitError, got %v", err)
+	}
+	if status.Code != 9 {
+		t.Errorf("Code = %d, want 9", status.Code)
+	}
+
+	// A command that does not exist in the container reports the container's 127 status.
+	err = rt.ExecCommand(name, "/app", []string{"/no/such/tool"})
+	if !errors.As(err, &status) || status.Code != 127 {
+		t.Errorf("expected CommandExitError{127}, got %v", err)
+	}
+
+	// 125 is reserved by `docker run` for the CLI's own failures, but `docker exec` can only exit
+	// non-zero because of the process it started, so a command exiting 125 keeps 125.
+	err = rt.ExecCommand(name, "/app", []string{"/bin/sh", "-c", "exit 125"})
+	if !errors.As(err, &status) || status.Code != 125 {
+		t.Errorf("expected CommandExitError{125}, got %v", err)
+	}
+}
+
+// TestDockerRuntime_CommandLifecycleInterruptedStart reproduces an interrupted one-shot command
+// against a live Docker daemon - the `glovebox run -- sleep 20` killed on the way in - and asserts
+// the container Glovebox started for it does not outlive Glovebox. Opt-in like
+// TestDockerRuntime_CommandLifecycle:
+//
+//	GLOVEBOX_TEST_DOCKER=1 go test ./internal/runtime/ -run CommandLifecycle
+func TestDockerRuntime_CommandLifecycleInterruptedStart(t *testing.T) {
+	if os.Getenv("GLOVEBOX_TEST_DOCKER") == "" {
+		t.Skip("set GLOVEBOX_TEST_DOCKER=1 to run against a live Docker daemon")
+	}
+
+	image := os.Getenv("GLOVEBOX_TEST_DOCKER_IMAGE")
+	if image == "" {
+		image = "alpine:3.20"
+	}
+	name := fmt.Sprintf("glovebox-test-int-%d", os.Getpid())
+	hostDir := t.TempDir()
+
+	rt := NewDocker(Stdio{})
+	t.Cleanup(func() {
+		_ = exec.Command("docker", "rm", "-f", name).Run()
+	})
+
+	if err := rt.CreateDetached(RunConfig{
+		ContainerName: name,
+		ImageName:     image,
+		HostPath:      hostDir,
+		WorkspacePath: "/app",
+	}); err != nil {
+		t.Fatalf("CreateDetached: %v", err)
+	}
+
+	catchSignalForTest(t, syscall.SIGTERM)
+
+	done := make(chan error, 1)
+	go func() {
+		done <- rt.ExecCommand(name, "/app", []string{"/bin/sh", "-c", "sleep 20"})
+	}()
+
+	// Interrupt while the container is still being brought up for the command, the way Ctrl-C or a
+	// CI timeout lands on a run.
+	time.Sleep(250 * time.Millisecond)
+	if err := syscall.Kill(os.Getpid(), syscall.SIGTERM); err != nil {
+		t.Fatalf("sending SIGTERM: %v", err)
+	}
+
+	select {
+	case err := <-done:
+		var status *CommandExitError
+		if !errors.As(err, &status) {
+			t.Fatalf("ExecCommand after the interrupt = %v, want a CommandExitError", err)
+		}
+		if status.Code != 128+int(syscall.SIGTERM) {
+			t.Errorf("exit status = %d, want %d", status.Code, 128+int(syscall.SIGTERM))
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("ExecCommand never returned after the interrupt")
+	}
+
+	// A container Glovebox started for the command must not outlive it.
+	deadline := time.Now().Add(15 * time.Second)
+	for rt.ContainerRunning(name) {
+		if time.Now().After(deadline) {
+			t.Fatalf("the container Glovebox started for the command was left running")
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
 }

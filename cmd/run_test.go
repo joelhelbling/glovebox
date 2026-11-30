@@ -2,11 +2,15 @@ package cmd
 
 import (
 	"errors"
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/fatih/color"
 
 	"github.com/joelhelbling/glovebox/internal/digest"
 	"github.com/joelhelbling/glovebox/internal/docker"
@@ -468,15 +472,18 @@ func resetRunGlobals(t *testing.T) {
 	origYes := runYes
 	origRT := rt
 	origReader := promptReader
+	origChatter := chatterToStderr
 	runFresh = false
 	runRM = false
 	runYes = false
+	chatterToStderr = false
 	t.Cleanup(func() {
 		runFresh = origFresh
 		runRM = origRM
 		runYes = origYes
 		rt = origRT
 		promptReader = origReader
+		chatterToStderr = origChatter
 	})
 }
 
@@ -1090,6 +1097,1018 @@ func TestRunAutoBuildAborted(t *testing.T) {
 		if len(stub.runCalls) != 0 || len(stub.startCalls) != 0 || len(stub.attachCalls) != 0 {
 			t.Errorf("expected no container creation/start/attach on abort, got run=%d start=%d attach=%d",
 				len(stub.runCalls), len(stub.startCalls), len(stub.attachCalls))
+		}
+	})
+}
+
+// commandStubRuntime adds the optional runtime.CommandRunner capability to the shared stub so
+// command-mode behavior can be tested without a container runtime.
+type commandStubRuntime struct {
+	*stubRuntime
+	createErr error
+	execErr   error
+	runErr    error
+	created   []runtime.RunConfig
+	execNames []string
+	execPaths []string
+	execArgvs [][]string
+
+	// execOutput is written to os.Stdout when ExecCommand runs, standing in for the container's
+	// own output. It is written at call time so tests can capture it by swapping os.Stdout first.
+	execOutput string
+
+	// runOutput is written to os.Stdout when RunInteractive runs, for the same reason.
+	runOutput string
+}
+
+type execCall struct {
+	name          string
+	workspacePath string
+	argv          []string
+}
+
+func (s *commandStubRuntime) CreateDetached(cfg runtime.RunConfig) error {
+	s.created = append(s.created, cfg)
+	return s.createErr
+}
+
+func (s *commandStubRuntime) ExecCommand(name, workspacePath string, argv []string) error {
+	s.execNames = append(s.execNames, name)
+	s.execPaths = append(s.execPaths, workspacePath)
+	s.execArgvs = append(s.execArgvs, argv)
+	if s.execOutput != "" {
+		fmt.Fprint(os.Stdout, s.execOutput)
+	}
+	return s.execErr
+}
+
+func (s *commandStubRuntime) RunInteractive(cfg runtime.RunConfig) error {
+	s.runCalls = append(s.runCalls, cfg)
+	if s.runOutput != "" {
+		fmt.Fprint(os.Stdout, s.runOutput)
+	}
+	return s.runErr
+}
+
+// captureExitCode replaces exitFunc so a test can see the exit status glovebox would exit with.
+func captureExitCode(t *testing.T) *int {
+	t.Helper()
+	orig := exitFunc
+	code := -1
+	exitFunc = func(c int) { code = c }
+	t.Cleanup(func() { exitFunc = orig })
+	return &code
+}
+
+// resetRunFlags clears runCmd's flags between test invocations and rebuilds its flag set.
+// pflag only resets the recorded position of `--` when a FlagSet is created, so reusing runCmd's
+// flag set for several Execute calls in one process makes ArgsLenAtDash report the *previous*
+// invocation's value (and leaves Changed set, which trips runCmd's --fresh/--rm exclusivity).
+// Rebuilding the flag set gives each invocation the same state a real `glovebox run` has.
+func resetRunFlags(t *testing.T) {
+	t.Helper()
+	runFresh = false
+	runRM = false
+	runYes = false
+	runCmd.ResetFlags()
+	bindRunFlags()
+	t.Cleanup(func() {
+		runFresh = false
+		runRM = false
+		runYes = false
+	})
+}
+
+// executeRunArgs drives the real `glovebox run` command through the real root command, so flags,
+// `--`, ArgsLenAtDash and runCmd's own argument validator are exercised exactly as in real usage.
+func executeRunArgs(t *testing.T, args ...string) error {
+	t.Helper()
+
+	resetRunFlags(t)
+	rootCmd.SetArgs(append([]string{"run"}, args...))
+	t.Cleanup(func() { rootCmd.SetArgs(nil) })
+	return rootCmd.Execute()
+}
+
+// captureRunStreams swaps both os.Stdout and os.Stderr (and color.Output, which follows stdout)
+// for pipes, runs fn, and returns what landed on each stream. The runtime's own stdio is not
+// touched: a stub writes to os.Stdout at call time, exactly as the real runtime writes the
+// container's output to the stdio it captured.
+func captureRunStreams(t *testing.T, fn func() error) (string, string, error) {
+	t.Helper()
+
+	origStdout, origStderr := os.Stdout, os.Stderr
+	origColorOutput := color.Output
+
+	outR, outW, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe() error: %v", err)
+	}
+	errR, errW, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe() error: %v", err)
+	}
+	os.Stdout, os.Stderr = outW, errW
+	color.Output = outW
+
+	fnErr := fn()
+
+	_ = outW.Close()
+	_ = errW.Close()
+	os.Stdout, os.Stderr = origStdout, origStderr
+	color.Output = origColorOutput
+
+	stdout, readErr := io.ReadAll(outR)
+	if readErr != nil {
+		t.Fatalf("reading captured stdout: %v", readErr)
+	}
+	stderr, readErr := io.ReadAll(errR)
+	if readErr != nil {
+		t.Fatalf("reading captured stderr: %v", readErr)
+	}
+	return string(stdout), string(stderr), fnErr
+}
+
+func TestSplitRunArgs(t *testing.T) {
+	tests := []struct {
+		name           string
+		args           []string
+		argsLenAtDash  int
+		wantDir        string
+		wantCommand    []string
+		wantErrMessage string
+	}{
+		{
+			name:          "no arguments keeps the interactive default",
+			args:          nil,
+			argsLenAtDash: -1,
+			wantDir:       ".",
+		},
+		{
+			name:          "single directory",
+			args:          []string{"/home/user/app"},
+			argsLenAtDash: -1,
+			wantDir:       "/home/user/app",
+		},
+		{
+			name:          "command only",
+			args:          []string{"claude", "-c", "Do the thing"},
+			argsLenAtDash: 0,
+			wantDir:       ".",
+			wantCommand:   []string{"claude", "-c", "Do the thing"},
+		},
+		{
+			name:          "directory then command",
+			args:          []string{"/home/user/app", "ls", "-la"},
+			argsLenAtDash: 1,
+			wantDir:       "/home/user/app",
+			wantCommand:   []string{"ls", "-la"},
+		},
+		{
+			name:           "bare terminator has no command",
+			args:           nil,
+			argsLenAtDash:  0,
+			wantErrMessage: "no command given after --",
+		},
+		{
+			name:           "more than one directory before the terminator",
+			args:           []string{"/a", "/b", "make"},
+			argsLenAtDash:  2,
+			wantErrMessage: "at most one directory",
+		},
+		{
+			name:           "two directories without a terminator",
+			args:           []string{"/a", "/b"},
+			argsLenAtDash:  -1,
+			wantErrMessage: "at most one directory",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir, command, err := splitRunArgs(tt.args, tt.argsLenAtDash)
+			if tt.wantErrMessage != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErrMessage) {
+					t.Fatalf("expected error containing %q, got %v", tt.wantErrMessage, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if dir != tt.wantDir {
+				t.Errorf("dir = %q, want %q", dir, tt.wantDir)
+			}
+			if strings.Join(command, "\x00") != strings.Join(tt.wantCommand, "\x00") {
+				t.Errorf("command = %q, want %q", command, tt.wantCommand)
+			}
+		})
+	}
+}
+
+func TestRunCommandFlagParsing(t *testing.T) {
+	// Glovebox's own flags must be parsed before `--`, and everything after it must reach the
+	// container untouched - including options that look like glovebox flags. Captured from the real
+	// runCmd, with only its RunE swapped for a recorder.
+	resetRunGlobals(t)
+	resetRunFlags(t)
+	origRunE := runCmd.RunE
+	t.Cleanup(func() { runCmd.RunE = origRunE })
+
+	var dash int
+	var got []string
+	runCmd.RunE = func(c *cobra.Command, args []string) error {
+		dash = c.ArgsLenAtDash()
+		got = args
+		return nil
+	}
+	// cobra's Execute always runs from the root command, so the arguments go on rootCmd.
+	rootCmd.SetArgs([]string{"run", "--fresh", "/home/user/app", "--", "claude", "-c", "Do the thing", "--fresh"})
+	t.Cleanup(func() { rootCmd.SetArgs(nil) })
+
+	if err := rootCmd.Execute(); err != nil {
+		t.Fatalf("execute: %v", err)
+	}
+
+	dir, command, err := splitRunArgs(got, dash)
+	if err != nil {
+		t.Fatalf("splitRunArgs: %v", err)
+	}
+	if dir != "/home/user/app" {
+		t.Errorf("dir = %q, want /home/user/app", dir)
+	}
+	want := []string{"claude", "-c", "Do the thing", "--fresh"}
+	if strings.Join(command, "\x00") != strings.Join(want, "\x00") {
+		t.Errorf("command = %q, want %q", command, want)
+	}
+}
+
+func TestRunCommandMode(t *testing.T) {
+	newStub := func(dir string, state *runtime.ContainerState) *commandStubRuntime {
+		return &commandStubRuntime{stubRuntime: &stubRuntime{
+			id:           "docker",
+			name:         "Docker",
+			caps:         runtime.Capabilities{SupportsDiff: true},
+			imageDigests: map[string]string{"glovebox:base": "sha256:base"},
+			containerStates: map[string]*runtime.ContainerState{
+				docker.ContainerName(dir): state,
+			},
+			diffs: map[string][]runtime.FileDiff{docker.ContainerName(dir): {{ChangeType: "A", Path: "/home/dev/.vimrc"}}},
+		}}
+	}
+
+	t.Run("command in a new container creates it detached and execs the command", func(t *testing.T) {
+		resetRunGlobals(t)
+		code := captureExitCode(t)
+		dir := setupProjectDirForRunTest(t)
+		cName := docker.ContainerName(dir)
+		stub := newStub(dir, &runtime.ContainerState{Exists: false})
+		rt = stub
+
+		if err := executeRunArgs(t, dir, "--", "claude", "-c", "Do the thing"); err != nil {
+			t.Fatalf("runRun: %v", err)
+		}
+
+		if len(stub.created) != 1 {
+			t.Fatalf("expected one CreateDetached call, got %d", len(stub.created))
+		}
+		cfg := stub.created[0]
+		if cfg.ContainerName != cName || cfg.HostPath != dir || cfg.ImageName != "glovebox:base" {
+			t.Errorf("unexpected create config: %+v", cfg)
+		}
+		if cfg.WorkspacePath != "/"+filepath.Base(dir) {
+			t.Errorf("WorkspacePath = %q", cfg.WorkspacePath)
+		}
+		if len(stub.execArgvs) != 1 {
+			t.Fatalf("expected one ExecCommand call, got %d", len(stub.execArgvs))
+		}
+		want := []string{"claude", "-c", "Do the thing"}
+		if strings.Join(stub.execArgvs[0], "\x00") != strings.Join(want, "\x00") {
+			t.Errorf("argv = %q, want %q", stub.execArgvs[0], want)
+		}
+		if stub.execPaths[0] != "/"+filepath.Base(dir) {
+			t.Errorf("workspace path = %q", stub.execPaths[0])
+		}
+		if len(stub.runCalls) != 0 {
+			t.Errorf("the container must not be created by running the command as its init process: %+v", stub.runCalls)
+		}
+		if len(stub.attachCalls) != 0 {
+			t.Errorf("command mode must not attach a shell, got %v", stub.attachCalls)
+		}
+		if len(stub.diffCalls) == 0 {
+			t.Error("expected the post-exit change summary to run after the command")
+		}
+		if *code != -1 {
+			t.Errorf("expected no exit call for a successful command, got code %d", *code)
+		}
+	})
+
+	t.Run("command in a running container execs into it without attaching", func(t *testing.T) {
+		resetRunGlobals(t)
+		code := captureExitCode(t)
+		dir := setupProjectDirForRunTest(t)
+		stub := newStub(dir, &runtime.ContainerState{Exists: true, Running: true, ImageDigest: "sha256:base"})
+		rt = stub
+
+		if err := executeRunArgs(t, dir, "--", "make", "test"); err != nil {
+			t.Fatalf("runRun: %v", err)
+		}
+
+		if len(stub.created) != 0 {
+			t.Errorf("must not recreate a running container, created=%d", len(stub.created))
+		}
+		if len(stub.execArgvs) != 1 || strings.Join(stub.execArgvs[0], " ") != "make test" {
+			t.Errorf("expected exec of make test, got %q", stub.execArgvs)
+		}
+		if len(stub.startCalls) != 0 || len(stub.attachCalls) != 0 {
+			t.Errorf("must not start or attach, got start=%v attach=%v", stub.startCalls, stub.attachCalls)
+		}
+		if *code != -1 {
+			t.Errorf("unexpected exit code %d", *code)
+		}
+	})
+
+	t.Run("command exit status becomes glovebox exit status after the change summary", func(t *testing.T) {
+		resetRunGlobals(t)
+		code := captureExitCode(t)
+		dir := setupProjectDirForRunTest(t)
+		stub := newStub(dir, &runtime.ContainerState{Exists: true, ImageDigest: "sha256:base"})
+		stub.execErr = &runtime.CommandExitError{Args: []string{"make", "test"}, Code: 7}
+		rt = stub
+
+		if err := executeRunArgs(t, dir, "--", "make", "test"); err != nil {
+			t.Fatalf("runRun: %v", err)
+		}
+		if *code != 7 {
+			t.Errorf("exit code = %d, want 7", *code)
+		}
+		if len(stub.diffCalls) == 0 {
+			t.Error("a failed command should still report the changes it made")
+		}
+	})
+
+	t.Run("runtime failure is returned as an error, not an exit status", func(t *testing.T) {
+		resetRunGlobals(t)
+		code := captureExitCode(t)
+		dir := setupProjectDirForRunTest(t)
+		stub := newStub(dir, &runtime.ContainerState{Exists: true, ImageDigest: "sha256:base"})
+		stub.execErr = errors.New("docker daemon unreachable")
+		rt = stub
+
+		err := executeRunArgs(t, dir, "--", "make", "test")
+		if err == nil || !strings.Contains(err.Error(), "unreachable") {
+			t.Fatalf("expected the runtime error, got %v", err)
+		}
+		if *code != -1 {
+			t.Errorf("must not exit with a status for a runtime failure, got %d", *code)
+		}
+	})
+
+	t.Run("existing container that cannot host a command suggests --fresh or --rm", func(t *testing.T) {
+		resetRunGlobals(t)
+		dir := setupProjectDirForRunTest(t)
+		stub := newStub(dir, &runtime.ContainerState{Exists: true, ImageDigest: "sha256:base"})
+		stub.execErr = fmt.Errorf("%w: Apple Containers needs an attached session", runtime.ErrContainerNotRunnable)
+		rt = stub
+
+		err := executeRunArgs(t, dir, "--", "make")
+		if err == nil || !strings.Contains(err.Error(), "--fresh") || !strings.Contains(err.Error(), "--rm") {
+			t.Fatalf("expected guidance about --fresh/--rm, got %v", err)
+		}
+	})
+
+	t.Run("--fresh with a command recreates the container and runs it", func(t *testing.T) {
+		resetRunGlobals(t)
+		dir := setupProjectDirForRunTest(t)
+		cName := docker.ContainerName(dir)
+		stub := newStub(dir, &runtime.ContainerState{Exists: true, ImageDigest: "sha256:base"})
+		rt = stub
+
+		if err := executeRunArgs(t, dir, "--fresh", "-y", "--", "make", "test"); err != nil {
+			t.Fatalf("runRun: %v", err)
+		}
+		if len(stub.removed) != 1 || stub.removed[0] != cName {
+			t.Errorf("expected the container to be removed first, got %v", stub.removed)
+		}
+		if len(stub.created) != 1 || len(stub.execArgvs) != 1 {
+			t.Errorf("expected a fresh container created for the command, created=%d exec=%q", len(stub.created), stub.execArgvs)
+		}
+	})
+
+	t.Run("--rm runs the command as the ephemeral container's init process", func(t *testing.T) {
+		resetRunGlobals(t)
+		code := captureExitCode(t)
+		dir := setupProjectDirForRunTest(t)
+		stub := newStub(dir, &runtime.ContainerState{Exists: false})
+		stub.runErr = &runtime.CommandExitError{Args: []string{"make"}, Code: 2}
+		rt = stub
+
+		if err := executeRunArgs(t, dir, "--rm", "--", "make"); err != nil {
+			t.Fatalf("runRun: %v", err)
+		}
+		if len(stub.runCalls) != 1 {
+			t.Fatalf("expected one RunInteractive call, got %d", len(stub.runCalls))
+		}
+		cfg := stub.runCalls[0]
+		if !cfg.Remove {
+			t.Error("--rm must create an ephemeral container")
+		}
+		want := []string{"make"}
+		if strings.Join(cfg.Command, " ") != "make" {
+			t.Errorf("Command = %q, want %q", cfg.Command, want)
+		}
+		if len(stub.created) != 0 || len(stub.execArgvs) != 0 {
+			t.Error("--rm should run the command directly, without a detached create/exec round trip")
+		}
+		if len(stub.diffCalls) != 0 {
+			t.Errorf("--rm removes the container, so there is nothing to diff, got %v", stub.diffCalls)
+		}
+		if *code != 2 {
+			t.Errorf("exit code = %d, want 2", *code)
+		}
+	})
+
+	t.Run("runtime without CreateDetached runs the command as the init process", func(t *testing.T) {
+		resetRunGlobals(t)
+		dir := setupProjectDirForRunTest(t)
+		stub := newStub(dir, &runtime.ContainerState{Exists: false})
+		stub.createErr = fmt.Errorf("%w: cannot create a container without running it", runtime.ErrNotSupported)
+		rt = stub
+
+		if err := executeRunArgs(t, dir, "--", "make", "test"); err != nil {
+			t.Fatalf("runRun: %v", err)
+		}
+		if len(stub.created) != 1 {
+			t.Errorf("expected CreateDetached to be attempted, got %d", len(stub.created))
+		}
+		if len(stub.runCalls) != 1 {
+			t.Fatalf("expected the init-process fallback, got runCalls=%d", len(stub.runCalls))
+		}
+		if strings.Join(stub.runCalls[0].Command, " ") != "make test" {
+			t.Errorf("Command = %q", stub.runCalls[0].Command)
+		}
+	})
+
+	t.Run("runtime without command support says so", func(t *testing.T) {
+		resetRunGlobals(t)
+		dir := setupProjectDirForRunTest(t)
+		plain := &stubRuntime{
+			id:              "apple",
+			name:            "Apple Containers",
+			imageDigests:    map[string]string{"glovebox:base": "sha256:base"},
+			containerStates: map[string]*runtime.ContainerState{docker.ContainerName(dir): {Exists: true, ImageDigest: "sha256:base"}},
+		}
+		rt = plain
+
+		err := executeRunArgs(t, dir, "--", "make")
+		if err == nil || !strings.Contains(err.Error(), "cannot run a command in an existing container") {
+			t.Fatalf("expected an unsupported-runtime error, got %v", err)
+		}
+		if len(plain.runCalls) != 0 {
+			t.Errorf("must not run anything, got %+v", plain.runCalls)
+		}
+	})
+
+	t.Run("--fresh with a command still refuses to remove a running container", func(t *testing.T) {
+		resetRunGlobals(t)
+		code := captureExitCode(t)
+		dir := setupProjectDirForRunTest(t)
+		stub := newStub(dir, &runtime.ContainerState{Exists: true, Running: true, ImageDigest: "sha256:base"})
+		rt = stub
+
+		err := executeRunArgs(t, dir, "--fresh", "-y", "--", "make", "test")
+		if err == nil || !strings.Contains(err.Error(), "currently running") {
+			t.Fatalf("expected the running container error, got %v", err)
+		}
+		if len(stub.removed) != 0 || len(stub.execArgvs) != 0 {
+			t.Errorf("must not touch a running container, removed=%v exec=%q", stub.removed, stub.execArgvs)
+		}
+		if *code != -1 {
+			t.Errorf("unexpected exit code %d", *code)
+		}
+	})
+
+	t.Run("terminator without a command is an error", func(t *testing.T) {
+		resetRunGlobals(t)
+		dir := setupProjectDirForRunTest(t)
+		stub := newStub(dir, &runtime.ContainerState{Exists: false})
+		rt = stub
+
+		err := executeRunArgs(t, dir, "--")
+		if err == nil || !strings.Contains(err.Error(), "no command given after --") {
+			t.Fatalf("expected a missing command error, got %v", err)
+		}
+		if len(stub.created) != 0 || len(stub.runCalls) != 0 {
+			t.Errorf("nothing should have run, created=%d run=%d", len(stub.created), len(stub.runCalls))
+		}
+	})
+
+	t.Run("without a terminator the interactive session is unchanged", func(t *testing.T) {
+		resetRunGlobals(t)
+		dir := setupProjectDirForRunTest(t)
+		stub := newStub(dir, &runtime.ContainerState{Exists: false})
+		rt = stub
+
+		if err := executeRunArgs(t, dir); err != nil {
+			t.Fatalf("runRun: %v", err)
+		}
+		if len(stub.runCalls) != 1 {
+			t.Fatalf("expected the interactive create path, got runCalls=%d created=%d", len(stub.runCalls), len(stub.created))
+		}
+		if len(stub.runCalls[0].Command) != 0 {
+			t.Errorf("interactive run must not carry a command: %q", stub.runCalls[0].Command)
+		}
+	})
+}
+
+// newCommandStubForRunTest builds a command-capable stub for a project directory: base image
+// present, the project container in the given state, and one uncommitted change to summarize.
+func newCommandStubForRunTest(dir string, state *runtime.ContainerState) *commandStubRuntime {
+	return &commandStubRuntime{stubRuntime: &stubRuntime{
+		id:           "docker",
+		name:         "Docker",
+		caps:         runtime.Capabilities{SupportsDiff: true},
+		imageDigests: map[string]string{"glovebox:base": "sha256:base"},
+		containerStates: map[string]*runtime.ContainerState{
+			docker.ContainerName(dir): state,
+		},
+		diffs: map[string][]runtime.FileDiff{docker.ContainerName(dir): {{ChangeType: "A", Path: "/home/dev/.vimrc"}}},
+	}}
+}
+
+// TestRunCommandModeStreams verifies that in command mode (everything after --) stdout carries
+// only the command's own output: every piece of glovebox chatter is routed to stderr.
+func TestRunCommandModeStreams(t *testing.T) {
+	const payload = "1\n2\n3\n"
+
+	t.Run("stdout is exactly the command output; banner and summary land on stderr", func(t *testing.T) {
+		resetRunGlobals(t)
+		captureExitCode(t)
+		dir := setupProjectDirForRunTest(t)
+		stub := newCommandStubForRunTest(dir, &runtime.ContainerState{Exists: false})
+		stub.execOutput = payload
+		rt = stub
+
+		stdout, stderr, err := captureRunStreams(t, func() error {
+			return executeRunArgs(t, dir, "--", "wc", "-l")
+		})
+		if err != nil {
+			t.Fatalf("run: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
+		}
+		if stdout != payload {
+			t.Errorf("stdout = %q, want exactly %q (glovebox chatter must not reach stdout)", stdout, payload)
+		}
+		for _, want := range []string{"Workspace", "Image", "Session ended"} {
+			if !strings.Contains(stderr, want) {
+				t.Errorf("expected stderr to contain %q, got:\n%s", want, stderr)
+			}
+		}
+	})
+
+	t.Run("drift warnings and build chatter also go to stderr in command mode", func(t *testing.T) {
+		resetRunGlobals(t)
+		captureExitCode(t)
+		dir := setupProjectDirForRunTest(t)
+		stub := newCommandStubForRunTest(dir, &runtime.ContainerState{Exists: true, ImageDigest: "sha256:old"})
+		stub.execOutput = payload
+		rt = stub
+
+		stdout, stderr, err := captureRunStreams(t, func() error {
+			return executeRunArgs(t, dir, "--", "wc", "-l")
+		})
+		if err != nil {
+			t.Fatalf("run: %v\nstderr:\n%s", err, stderr)
+		}
+		if stdout != payload {
+			t.Errorf("stdout = %q, want exactly %q", stdout, payload)
+		}
+		if !strings.Contains(stderr, "older version") {
+			t.Errorf("expected the stale-container warning on stderr, got:\n%s", stderr)
+		}
+	})
+
+	t.Run("ephemeral --rm command mode keeps stdout clean as well", func(t *testing.T) {
+		resetRunGlobals(t)
+		captureExitCode(t)
+		dir := setupProjectDirForRunTest(t)
+		stub := newCommandStubForRunTest(dir, &runtime.ContainerState{Exists: false})
+		stub.runOutput = payload
+		rt = stub
+
+		stdout, stderr, err := captureRunStreams(t, func() error {
+			return executeRunArgs(t, "--rm", dir, "--", "wc", "-l")
+		})
+		if err != nil {
+			t.Fatalf("run: %v\nstderr:\n%s", err, stderr)
+		}
+		if stdout != payload {
+			t.Errorf("stdout = %q, want exactly %q", stdout, payload)
+		}
+		if !strings.Contains(stderr, "Workspace") {
+			t.Errorf("expected the banner on stderr, got:\n%s", stderr)
+		}
+	})
+
+	t.Run("the interactive session still prints its banner and summary on stdout", func(t *testing.T) {
+		resetRunGlobals(t)
+		dir := setupProjectDirForRunTest(t)
+		stub := newCommandStubForRunTest(dir, &runtime.ContainerState{Exists: false})
+		stub.runOutput = payload
+		rt = stub
+
+		stdout, stderr, err := captureRunStreams(t, func() error {
+			return executeRunArgs(t, dir)
+		})
+		if err != nil {
+			t.Fatalf("run: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
+		}
+		for _, want := range []string{"Workspace", "Image"} {
+			if !strings.Contains(stdout, want) {
+				t.Errorf("expected the banner on stdout, got stdout:\n%s", stdout)
+			}
+		}
+		if strings.Contains(stderr, "Workspace") {
+			t.Errorf("interactive chatter must not move to stderr, got stderr:\n%s", stderr)
+		}
+	})
+}
+
+// TestRunFreshWithCommand checks that --fresh never reads the confirmation from the stdin a
+// command needs.
+func TestRunFreshWithCommand(t *testing.T) {
+	t.Run("command mode without -y and a non-terminal stdin errors instead of prompting", func(t *testing.T) {
+		resetRunGlobals(t)
+		dir := setupProjectDirForRunTest(t)
+		stub := newCommandStubForRunTest(dir, &runtime.ContainerState{Exists: true, ImageDigest: "sha256:base"})
+		rt = stub
+
+		// Simulate a piped stdin: `echo ... | glovebox run --fresh -- make test`.
+		origStdin := os.Stdin
+		_, writeEnd, err := os.Pipe()
+		if err != nil {
+			t.Fatalf("os.Pipe() error: %v", err)
+		}
+		os.Stdin = writeEnd // read end unused; either way stdin is not a terminal
+		t.Cleanup(func() {
+			os.Stdin = origStdin
+			_ = writeEnd.Close()
+		})
+
+		err = executeRunArgs(t, dir, "--fresh", "--", "make", "test")
+		if err == nil || !strings.Contains(err.Error(), "--fresh with a command needs -y/--yes") {
+			t.Fatalf("expected the --fresh needs -y error, got %v", err)
+		}
+		if len(stub.removed) != 0 || len(stub.execArgvs) != 0 {
+			t.Errorf("nothing may be removed or run, removed=%v exec=%q", stub.removed, stub.execArgvs)
+		}
+	})
+
+	t.Run("command mode with -y proceeds", func(t *testing.T) {
+		resetRunGlobals(t)
+		dir := setupProjectDirForRunTest(t)
+		cName := docker.ContainerName(dir)
+		stub := newCommandStubForRunTest(dir, &runtime.ContainerState{Exists: true, ImageDigest: "sha256:base"})
+		rt = stub
+
+		if err := executeRunArgs(t, dir, "--fresh", "-y", "--", "make", "test"); err != nil {
+			t.Fatalf("run: %v", err)
+		}
+		if len(stub.removed) != 1 || stub.removed[0] != cName || len(stub.execArgvs) != 1 {
+			t.Errorf("expected remove of %s then exec, removed=%v exec=%q", cName, stub.removed, stub.execArgvs)
+		}
+	})
+
+	t.Run("the interactive --fresh prompt is unchanged without a command", func(t *testing.T) {
+		resetRunGlobals(t)
+		dir := setupProjectDirForRunTest(t)
+		stub := newCommandStubForRunTest(dir, &runtime.ContainerState{Exists: true, ImageDigest: "sha256:base"})
+		rt = stub
+		promptReader = strings.NewReader("n\n")
+
+		err := executeRunArgs(t, dir, "--fresh")
+		if !errors.Is(err, ErrAborted) {
+			t.Fatalf("expected ErrAborted from the interactive --fresh prompt, got %v", err)
+		}
+		if len(stub.removed) != 0 {
+			t.Errorf("must not remove on decline, removed=%v", stub.removed)
+		}
+	})
+}
+
+// TestRunArgsValidation checks both argument-error texts through the real CLI: cobra's own wording
+// must survive for the interactive form, and the command-mode rule must report the directories
+// given before `--`.
+func TestRunArgsValidation(t *testing.T) {
+	t.Run("too many directories without -- keeps cobra's message", func(t *testing.T) {
+		resetRunGlobals(t)
+		dir := setupProjectDirForRunTest(t)
+		rt = newCommandStubForRunTest(dir, &runtime.ContainerState{Exists: false})
+
+		err := executeRunArgs(t, dir, "another-dir")
+		want := "accepts at most 1 arg(s), received 2"
+		if err == nil || err.Error() != want {
+			t.Fatalf("error = %v, want %q", err, want)
+		}
+	})
+
+	t.Run("too many directories before -- reports the run-specific message", func(t *testing.T) {
+		resetRunGlobals(t)
+		dir := setupProjectDirForRunTest(t)
+		rt = newCommandStubForRunTest(dir, &runtime.ContainerState{Exists: false})
+
+		err := executeRunArgs(t, dir, "another-dir", "--", "make")
+		if err == nil || !strings.Contains(err.Error(), "at most one directory before --") {
+			t.Fatalf("expected the before--- error, got %v", err)
+		}
+		if !strings.Contains(err.Error(), dir) || !strings.Contains(err.Error(), "another-dir") {
+			t.Errorf("error should name the offending directories, got %v", err)
+		}
+	})
+
+	t.Run("one directory plus a command is accepted", func(t *testing.T) {
+		resetRunGlobals(t)
+		dir := setupProjectDirForRunTest(t)
+		stub := newCommandStubForRunTest(dir, &runtime.ContainerState{Exists: true, ImageDigest: "sha256:base"})
+		rt = stub
+
+		if err := executeRunArgs(t, dir, "--", "make"); err != nil {
+			t.Fatalf("run: %v", err)
+		}
+		if len(stub.execArgvs) != 1 || strings.Join(stub.execArgvs[0], " ") != "make" {
+			t.Errorf("expected exec of make, got %q", stub.execArgvs)
+		}
+	})
+}
+
+// setupProjectProfileForRunTest writes a project profile into dir and returns the image name
+// glovebox will build for it.
+func setupProjectProfileForRunTest(t *testing.T, dir string, mods []string) string {
+	t.Helper()
+	pp := profile.NewProfile()
+	pp.Mods = mods
+	if err := pp.SaveTo(profile.ProjectPath(dir)); err != nil {
+		t.Fatalf("saving project profile: %v", err)
+	}
+	return profile.GenerateImageName(dir)
+}
+
+// TestRunAutoBuildStreamPurity checks that images glovebox builds on a run's behalf never write
+// into the stdout that a `--` command owns: the auto-build chatter lands on stderr, byte for byte.
+func TestRunAutoBuildStreamPurity(t *testing.T) {
+	const payload = "hello\n"
+
+	// The lines 'glovebox build' prints while generating a Dockerfile and building an image.
+	t.Run("an auto-built project image leaves stdout as exactly the command output", func(t *testing.T) {
+		resetRunGlobals(t)
+		captureExitCode(t)
+		dir := setupProjectDirForRunTest(t)
+		imageName := setupProjectProfileForRunTest(t, dir, []string{"os/ubuntu", "tools/tmux-ubuntu"})
+
+		stub := newCommandStubForRunTest(dir, &runtime.ContainerState{Exists: false})
+		stub.afterBuildDigest = map[string]string{imageName: "sha256:project-built"}
+		stub.execOutput = payload
+		rt = stub
+
+		stdout, stderr, err := captureRunStreams(t, func() error {
+			return executeRunArgs(t, dir, "--", "cat", "out")
+		})
+		if err != nil {
+			t.Fatalf("run: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
+		}
+		if stdout != payload {
+			t.Errorf("stdout = %q, want exactly %q (auto-build chatter must not reach stdout)", stdout, payload)
+		}
+		for _, want := range []string{
+			"Project image " + imageName + " not found. Building...",
+			"Generated Dockerfile",
+			"Building image " + imageName,
+			"Image " + imageName + " built successfully",
+		} {
+			if !strings.Contains(stderr, want) {
+				t.Errorf("expected stderr to contain %q, got:\n%s", want, stderr)
+			}
+		}
+		if strings.Contains(stdout, "Dockerfile") || strings.Contains(stdout, "Building image") {
+			t.Errorf("build chatter leaked to stdout:\n%s", stdout)
+		}
+		if len(stub.buildCalls) != 1 || stub.buildCalls[0] != imageName {
+			t.Errorf("expected the project image to be built once, got %v", stub.buildCalls)
+		}
+	})
+
+	t.Run("an auto-built base image is kept off stdout as well", func(t *testing.T) {
+		resetRunGlobals(t)
+		captureExitCode(t)
+		dir := setupProjectDirForRunTest(t)
+		imageName := setupProjectProfileForRunTest(t, dir, []string{"os/ubuntu", "tools/tmux-ubuntu"})
+
+		stub := newCommandStubForRunTest(dir, &runtime.ContainerState{Exists: false})
+		stub.imageDigests = map[string]string{} // no base image and no project image yet
+		stub.afterBuildDigest = map[string]string{
+			"glovebox:base": "sha256:base-built",
+			imageName:       "sha256:project-built",
+		}
+		stub.execOutput = payload
+		rt = stub
+
+		stdout, stderr, err := captureRunStreams(t, func() error {
+			return executeRunArgs(t, dir, "--", "cat", "out")
+		})
+		if err != nil {
+			t.Fatalf("run: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
+		}
+		if stdout != payload {
+			t.Errorf("stdout = %q, want exactly %q", stdout, payload)
+		}
+		for _, want := range []string{
+			"Base image not found. Building glovebox:base first...",
+			"Building image glovebox:base",
+			"Image glovebox:base built successfully",
+			"Building image " + imageName,
+			"Image " + imageName + " built successfully",
+		} {
+			if !strings.Contains(stderr, want) {
+				t.Errorf("expected stderr to contain %q, got:\n%s", want, stderr)
+			}
+		}
+		if stdout != payload {
+			t.Errorf("stdout must stay exactly the command output, got:\n%s", stdout)
+		}
+		if len(stub.buildCalls) != 2 || stub.buildCalls[0] != "glovebox:base" || stub.buildCalls[1] != imageName {
+			t.Errorf("expected base then project image builds, got %v", stub.buildCalls)
+		}
+	})
+}
+
+// TestRunBaseProfileHandoffWithCommand checks that a missing base profile never turns into a
+// prompt that eats the stdin a `--` command needs.
+func TestRunBaseProfileHandoffWithCommand(t *testing.T) {
+	// setupEmptyHomeProjectDir returns a project directory with no project profile and a HOME with
+	// no ~/.glovebox/profile.yaml, the state where 'glovebox run' would offer to run init.
+	setupEmptyHomeProjectDir := func(t *testing.T) string {
+		t.Helper()
+		t.Setenv("HOME", t.TempDir())
+		dir := filepath.Join(t.TempDir(), "demo-proj")
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		return dir
+	}
+
+	t.Run("command mode with a piped stdin errors, prompts nothing and consumes nothing", func(t *testing.T) {
+		resetRunGlobals(t)
+		captureExitCode(t)
+		dir := setupEmptyHomeProjectDir(t)
+
+		stub := newCommandStubForRunTest(dir, &runtime.ContainerState{Exists: false})
+		stub.imageDigests = map[string]string{} // no base image either
+		rt = stub
+
+		// Simulate `printf "DATA1\nDATA2\n" | glovebox run -- cat`.
+		readEnd, writeEnd, err := os.Pipe()
+		if err != nil {
+			t.Fatalf("os.Pipe() error: %v", err)
+		}
+		if _, err := writeEnd.WriteString("DATA1\nDATA2\n"); err != nil {
+			t.Fatalf("writing piped stdin: %v", err)
+		}
+		origStdin := os.Stdin
+		os.Stdin = readEnd
+		promptReader = readEnd
+		t.Cleanup(func() {
+			os.Stdin = origStdin
+			_ = readEnd.Close()
+		})
+
+		stdout, stderr, runErr := captureRunStreams(t, func() error {
+			return executeRunArgs(t, dir, "--", "cat")
+		})
+		_ = writeEnd.Close()
+		leftover, readErr := io.ReadAll(readEnd)
+		if readErr != nil {
+			t.Fatalf("reading leftover stdin: %v", readErr)
+		}
+
+		if runErr == nil {
+			t.Fatalf("expected an error, got nil\nstdout:\n%s\nstderr:\n%s", stdout, stderr)
+		}
+		if !strings.Contains(runErr.Error(), "glovebox init --base") || !strings.Contains(runErr.Error(), "command owns stdin") {
+			t.Errorf("error = %v, want the init --base guidance and the stdin explanation", runErr)
+		}
+		if !runCmd.SilenceUsage {
+			t.Error("expected SilenceUsage to be set when a command owns stdin")
+		}
+		if string(leftover) != "DATA1\nDATA2\n" {
+			t.Errorf("piped stdin was consumed, leftover = %q", string(leftover))
+		}
+		if strings.Contains(stderr, "No glovebox base profile found") || strings.Contains(stderr, "[Y/n]") {
+			t.Errorf("nothing should have been prompted, stderr:\n%s", stderr)
+		}
+		if stdout != "" {
+			t.Errorf("stdout = %q, want nothing but the command's own output (the command never ran)", stdout)
+		}
+		if len(stub.buildCalls) != 0 || len(stub.runCalls) != 0 || len(stub.execNames) != 0 {
+			t.Errorf("nothing should have been built or run, builds=%v runs=%d execs=%v", stub.buildCalls, len(stub.runCalls), stub.execNames)
+		}
+	})
+
+	t.Run("the interactive session still offers to run init --base", func(t *testing.T) {
+		for _, input := range []string{"n\n", ""} {
+			resetRunGlobals(t)
+			dir := setupEmptyHomeProjectDir(t)
+
+			stub := newCommandStubForRunTest(dir, &runtime.ContainerState{Exists: false})
+			stub.imageDigests = map[string]string{}
+			rt = stub
+			promptReader = strings.NewReader(input)
+
+			stdout, stderr, runErr := captureRunStreams(t, func() error {
+				return executeRunArgs(t, dir)
+			})
+
+			if runErr == nil || !strings.Contains(runErr.Error(), "glovebox init --base") {
+				t.Fatalf("expected the init --base error for input %q, got %v", input, runErr)
+			}
+			if !strings.Contains(stdout, "No glovebox base profile found") || !strings.Contains(stdout, "[Y/n]") {
+				t.Errorf("expected the prompt on stdout for input %q, got stdout:\n%s\nstderr:\n%s", input, stdout, stderr)
+			}
+			if strings.Contains(stderr, "No glovebox base profile found") {
+				t.Errorf("interactive prompt must stay on stdout, stderr:\n%s", stderr)
+			}
+			if len(stub.buildCalls) != 0 {
+				t.Errorf("no image should be built after a declined prompt, got %v", stub.buildCalls)
+			}
+		}
+	})
+}
+
+// TestRunCommandModeBlocksBuildConfirmations drives the whole path: a `glovebox run -- <command>`
+// that has to build an image whose Dockerfile was edited by hand must refuse to ask, and must
+// leave the command's piped stdin untouched.
+func TestRunCommandModeBlocksBuildConfirmations(t *testing.T) {
+	t.Run("a hand-edited project Dockerfile errors instead of consuming the command's stdin", func(t *testing.T) {
+		resetRunGlobals(t)
+		captureExitCode(t)
+		dir := setupProjectDirForRunTest(t)
+		imageName := setupProjectProfileForRunTest(t, dir, []string{"os/ubuntu", "tools/tmux-ubuntu"})
+
+		// Record the digest of the Dockerfile glovebox would generate, then edit the file by hand.
+		pp, err := profile.LoadProject(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		content, err := generator.GenerateProject(pp.Mods, []string{"os/ubuntu"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(pp.DockerfilePath(), []byte(content), 0644); err != nil {
+			t.Fatal(err)
+		}
+		pp.UpdateBuildInfo(digest.Calculate(content))
+		pp.Build.ImageName = imageName
+		if err := pp.Save(); err != nil {
+			t.Fatal(err)
+		}
+		edited := content + "\n# hand edit\n"
+		if err := os.WriteFile(pp.DockerfilePath(), []byte(edited), 0644); err != nil {
+			t.Fatal(err)
+		}
+
+		stub := newCommandStubForRunTest(dir, &runtime.ContainerState{Exists: false})
+		stub.imageDigests = map[string]string{} // neither the base nor the project image exists yet
+		stub.afterBuildDigest = map[string]string{"glovebox:base": "sha256:base-built"}
+		rt = stub
+		leftover := pipeStdinForTest(t, pipedCommandInput)
+
+		stdout, stderr, runErr := captureRunStreams(t, func() error {
+			return executeRunArgs(t, dir, "--", "cat")
+		})
+
+		if !errors.Is(runErr, errStdinOwnedByCommand) {
+			t.Fatalf("error = %v, want the stdin-owned-by-command error\nstdout:\n%s\nstderr:\n%s", runErr, stdout, stderr)
+		}
+		if !strings.Contains(runErr.Error(), "glovebox build") {
+			t.Errorf("error = %v, want guidance to run 'glovebox build' first", runErr)
+		}
+		if got := leftover(); got != pipedCommandInput {
+			t.Errorf("piped stdin was consumed, leftover = %q", got)
+		}
+		for _, promptText := range []string{"Proceed?", "[r]egenerate"} {
+			if strings.Contains(stderr, promptText) || strings.Contains(stdout, promptText) {
+				t.Errorf("nothing should have been prompted, stdout:\n%s\nstderr:\n%s", stdout, stderr)
+			}
+		}
+		if stdout != "" {
+			t.Errorf("stdout = %q, want nothing while a command owns it", stdout)
+		}
+		if !runCmd.SilenceUsage {
+			t.Error("expected SilenceUsage to be set when a command owns stdin")
+		}
+		if len(stub.execNames) != 0 || len(stub.runCalls) != 0 {
+			t.Errorf("the command should never have run, execs=%v runs=%d", stub.execNames, len(stub.runCalls))
+		}
+		if got, _ := os.ReadFile(pp.DockerfilePath()); string(got) != edited {
+			t.Error("the hand-edited Dockerfile should not have been regenerated")
 		}
 	})
 }
