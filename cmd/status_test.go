@@ -2,11 +2,14 @@ package cmd
 
 import (
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/joelhelbling/glovebox/internal/digest"
 	"github.com/joelhelbling/glovebox/internal/docker"
+	"github.com/joelhelbling/glovebox/internal/generator"
 	"github.com/joelhelbling/glovebox/internal/profile"
 	"github.com/joelhelbling/glovebox/internal/runtime"
 	"github.com/joelhelbling/glovebox/internal/ui"
@@ -467,4 +470,207 @@ func TestStatusCommittedChangesAndStaleContainer(t *testing.T) {
 			t.Errorf("expected no false base drift warning on apple runtime, got: %+v", item)
 		}
 	}
+}
+
+func TestStatusDockerfileDriftStates(t *testing.T) {
+	allStates := []string{
+		"Up to date",
+		"Dockerfile regenerated; image not rebuilt",
+		"Profile has changed since last build",
+		"Modified since generation",
+	}
+
+	assertExactDockerfileState := func(t *testing.T, items []ui.StatusItem, wantState string, wantStatus ui.ItemStatus) {
+		t.Helper()
+		var matched []ui.StatusItem
+		for _, item := range items {
+			for _, s := range allStates {
+				if item.Value == s {
+					matched = append(matched, item)
+				}
+			}
+		}
+		if len(matched) != 1 {
+			t.Fatalf("expected exactly 1 Dockerfile state item (%q), got %d: %+v (all items: %+v)", wantState, len(matched), matched, items)
+		}
+		if matched[0].Value != wantState || matched[0].Status != wantStatus {
+			t.Errorf("got Dockerfile state %+v, want Value=%q Status=%v", matched[0], wantState, wantStatus)
+		}
+	}
+
+	setupBase := func(t *testing.T) (*profile.Profile, string) {
+		t.Helper()
+		tmpHome := t.TempDir()
+		t.Setenv("HOME", tmpHome)
+
+		globalPath, err := profile.GlobalPath()
+		if err != nil {
+			t.Fatal(err)
+		}
+		gp := profile.NewProfile()
+		gp.Mods = []string{"os/ubuntu"}
+		df, err := generator.GenerateBase(gp.Mods)
+		if err != nil {
+			t.Fatal(err)
+		}
+		d := digest.Calculate(df)
+		gp.UpdateBuildInfo(d)
+		gp.SetBuiltDockerfileDigest("docker", d)
+		gp.SetImageDigest("docker", "sha256:base-v1")
+		if err := gp.SaveTo(globalPath); err != nil {
+			t.Fatal(err)
+		}
+		gp.IsGlobal = true
+		if err := os.WriteFile(gp.DockerfilePath(), []byte(df), 0644); err != nil {
+			t.Fatal(err)
+		}
+		return gp, df
+	}
+
+	origRT := rt
+	t.Cleanup(func() { rt = origRT })
+
+	dockerRT := &stubRuntime{
+		id:           "docker",
+		name:         "Docker",
+		imageDigests: map[string]string{"glovebox:base": "sha256:base-v1"},
+	}
+
+	t.Run("up to date", func(t *testing.T) {
+		rt = dockerRT
+		gp, _ := setupBase(t)
+		sec := buildBaseSection(gp)
+		assertExactDockerfileState(t, sec.Items, "Up to date", ui.StatusOK)
+	})
+
+	t.Run("profile changed never prints Up to date alongside drift", func(t *testing.T) {
+		rt = dockerRT
+		gp, _ := setupBase(t)
+		gp.AddMod("editors/vim-ubuntu")
+		if err := gp.Save(); err != nil {
+			t.Fatal(err)
+		}
+		sec := buildBaseSection(gp)
+		assertExactDockerfileState(t, sec.Items, "Profile has changed since last build", ui.StatusWarning)
+	})
+
+	t.Run("Dockerfile regenerated but image not rebuilt", func(t *testing.T) {
+		rt = dockerRT
+		gp, _ := setupBase(t)
+		gp.AddMod("editors/vim-ubuntu")
+		newDF, err := generator.GenerateBase(gp.Mods)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Simulate --generate-only: writes Dockerfile and updates DockerfileDigest, leaves BuiltDockerfileDigests untouched
+		if err := os.WriteFile(gp.DockerfilePath(), []byte(newDF), 0644); err != nil {
+			t.Fatal(err)
+		}
+		gp.UpdateBuildInfo(digest.Calculate(newDF))
+		if err := gp.Save(); err != nil {
+			t.Fatal(err)
+		}
+
+		sec := buildBaseSection(gp)
+		assertExactDockerfileState(t, sec.Items, "Dockerfile regenerated; image not rebuilt", ui.StatusWarning)
+	})
+
+	t.Run("Dockerfile edited by hand", func(t *testing.T) {
+		rt = dockerRT
+		gp, df := setupBase(t)
+		if err := os.WriteFile(gp.DockerfilePath(), []byte(df+"\n# manual edit\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		sec := buildBaseSection(gp)
+		assertExactDockerfileState(t, sec.Items, "Modified since generation", ui.StatusWarning)
+	})
+
+	t.Run("legacy profile without BuiltDockerfileDigests prints Up to date", func(t *testing.T) {
+		rt = dockerRT
+		gp, _ := setupBase(t)
+		gp.Build.BuiltDockerfileDigests = nil
+		if err := gp.Save(); err != nil {
+			t.Fatal(err)
+		}
+		sec := buildBaseSection(gp)
+		assertExactDockerfileState(t, sec.Items, "Up to date", ui.StatusOK)
+	})
+
+	t.Run("cross-runtime: regenerated Dockerfile warns on docker but not on apple without built digest", func(t *testing.T) {
+		gp, _ := setupBase(t)
+		gp.AddMod("editors/vim-ubuntu")
+		newDF, err := generator.GenerateBase(gp.Mods)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(gp.DockerfilePath(), []byte(newDF), 0644); err != nil {
+			t.Fatal(err)
+		}
+		gp.UpdateBuildInfo(digest.Calculate(newDF))
+		if err := gp.Save(); err != nil {
+			t.Fatal(err)
+		}
+
+		rt = dockerRT
+		dockerSec := buildBaseSection(gp)
+		assertExactDockerfileState(t, dockerSec.Items, "Dockerfile regenerated; image not rebuilt", ui.StatusWarning)
+
+		rt = &stubRuntime{
+			id:           "apple",
+			name:         "Apple Containers",
+			imageDigests: map[string]string{"glovebox:base": "sha256:apple-base"},
+		}
+		appleSec := buildBaseSection(gp)
+		assertExactDockerfileState(t, appleSec.Items, "Up to date", ui.StatusOK)
+	})
+
+	t.Run("project section shows regenerated state and rebuild hint", func(t *testing.T) {
+		gp, _ := setupBase(t)
+		projectDir := filepath.Join(t.TempDir(), "proj-status")
+		pp := profile.NewProfile()
+		pp.Mods = []string{"editors/vim-ubuntu"}
+		projDF1, err := generator.GenerateProject(pp.Mods, gp.Mods)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pp.UpdateBuildInfo(digest.Calculate(projDF1))
+		pp.SetBuiltDockerfileDigest("docker", digest.Calculate(projDF1))
+		pp.SetBaseDigest("docker", "sha256:base-v1")
+		if err := pp.SaveTo(profile.ProjectPath(projectDir)); err != nil {
+			t.Fatal(err)
+		}
+
+		pp.AddMod("ai/claude-code")
+		projDF2, err := generator.GenerateProject(pp.Mods, gp.Mods)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(pp.DockerfilePath(), []byte(projDF2), 0644); err != nil {
+			t.Fatal(err)
+		}
+		pp.UpdateBuildInfo(digest.Calculate(projDF2))
+		if err := pp.Save(); err != nil {
+			t.Fatal(err)
+		}
+
+		rt = &stubRuntime{
+			id:   "docker",
+			name: "Docker",
+			imageDigests: map[string]string{
+				"glovebox:base": "sha256:base-v1",
+				pp.ImageName():  "sha256:proj-v1",
+			},
+		}
+		projSec := buildProjectSection(pp, gp)
+		assertExactDockerfileState(t, projSec.Items, "Dockerfile regenerated; image not rebuilt", ui.StatusWarning)
+		var foundNote bool
+		for _, item := range projSec.Items {
+			if item.Value == "Dockerfile regenerated; image not rebuilt" && item.Note == "Run 'glovebox build' to rebuild." {
+				foundNote = true
+			}
+		}
+		if !foundNote {
+			t.Errorf("expected project rebuild hint note, got items: %+v", projSec.Items)
+		}
+	})
 }
