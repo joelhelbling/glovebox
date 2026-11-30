@@ -24,6 +24,17 @@ const (
 	SourceHost    Source = "host"
 )
 
+// reservedNames are environment variables managed internally by glovebox itself.
+// Rejecting them in env files and -e flags keeps banner, label, container env, and drift in sync.
+var reservedNames = map[string]bool{
+	"MISE_TRUSTED_CONFIG_PATHS": true,
+}
+
+// IsReservedName reports whether name is managed internally by glovebox and cannot be overridden.
+func IsReservedName(name string) bool {
+	return reservedNames[name]
+}
+
 // Entry represents a single KEY=VALUE line parsed from an env file or -e flag.
 type Entry struct {
 	Key   string
@@ -80,6 +91,21 @@ func (r *Resolution) Keys() []string {
 	return keys
 }
 
+// CLIOverrideKeys returns the sorted list of resolved variable names whose winning
+// source was a CLI -e override.
+func (r *Resolution) CLIOverrideKeys() []string {
+	if r == nil || len(r.Vars) == 0 {
+		return nil
+	}
+	var keys []string
+	for _, v := range r.Vars {
+		if v.Source == SourceCLI {
+			keys = append(keys, v.Name)
+		}
+	}
+	return keys
+}
+
 // BannerEntries returns human-readable "NAME (source)" entries for banner display,
 // never containing secret values.
 func (r *Resolution) BannerEntries() []string {
@@ -103,7 +129,7 @@ type ResolveOptions struct {
 	CLIOverrides     []Entry                     // Parsed -e NAME=VALUE overrides
 	LookupEnv        func(string) (string, bool) // Defaults to os.LookupEnv if nil
 	CheckWarnings    bool                        // If true, collect permission and git safety warnings
-	DisplayPath      func(string) string         // Optional path formatter for warnings
+	DisplayPath      func(string) string         // Optional path formatter for warnings and errors
 }
 
 // GlobalPath returns the path to the global shared env file (~/.glovebox/env).
@@ -141,10 +167,13 @@ func ValidName(name string) bool {
 }
 
 // Parse parses plain KEY=VALUE lines from r.
-// Blank lines and lines whose first non-whitespace character is '#' are ignored.
-// Optional matching surrounding single or double quotes are stripped from values.
-// No variable interpolation or command substitution is performed.
-// Returned errors never include secret values.
+//   - A leading UTF-8 BOM on line 1 is stripped.
+//   - Blank lines and full comment lines (first non-whitespace char is '#') are ignored.
+//   - An optional leading "export " prefix is accepted.
+//   - Optional matching surrounding single or double quotes are stripped from values;
+//     unterminated opening quotes (including multi-line values) are rejected.
+//   - No variable interpolation, command substitution, or inline '#' stripping is performed.
+//   - Returned errors NEVER echo any part of the offending line (file/line number only).
 func Parse(r io.Reader) ([]Entry, error) {
 	reader := bufio.NewReader(r)
 	var entries []Entry
@@ -159,6 +188,10 @@ func Parse(r io.Reader) ([]Entry, error) {
 			break
 		}
 		lineNum++
+
+		if lineNum == 1 {
+			line = strings.TrimPrefix(line, "\uFEFF")
+		}
 
 		// Strip trailing newline and optional CR
 		line = strings.TrimRight(line, "\r\n")
@@ -176,15 +209,31 @@ func Parse(r io.Reader) ([]Entry, error) {
 		}
 
 		key := strings.TrimSpace(line[:eqIdx])
+		if strings.HasPrefix(key, "export ") || strings.HasPrefix(key, "export\t") {
+			key = strings.TrimSpace(key[len("export"):])
+		}
 		if key == "" {
 			return nil, fmt.Errorf("line %d: empty variable name", lineNum)
 		}
 		if !ValidName(key) {
-			return nil, fmt.Errorf("line %d: invalid variable name %q", lineNum, key)
+			return nil, fmt.Errorf("line %d: invalid variable name", lineNum)
+		}
+		if IsReservedName(key) {
+			return nil, fmt.Errorf("line %d: %s is managed by glovebox and cannot be overridden", lineNum, key)
 		}
 
 		rawVal := strings.Trim(line[eqIdx+1:], " \t")
-		val := stripOptionalQuotes(rawVal)
+
+		// Reject an unquoted value consisting solely of '=' characters (such as a bare
+		// base64 token ending in '==' pasted on its own line without a KEY= prefix).
+		if rawVal != "" && strings.Trim(rawVal, "=") == "" {
+			return nil, fmt.Errorf("line %d: invalid entry (expected KEY=VALUE)", lineNum)
+		}
+
+		val, quoteErr := parseValue(rawVal, lineNum)
+		if quoteErr != nil {
+			return nil, quoteErr
+		}
 
 		entries = append(entries, Entry{
 			Key:   key,
@@ -200,50 +249,62 @@ func Parse(r io.Reader) ([]Entry, error) {
 	return entries, nil
 }
 
-// stripOptionalQuotes removes one layer of matching surrounding double or single quotes.
-// Content inside quotes is kept completely literal (no interpolation or escape expansion).
-func stripOptionalQuotes(s string) string {
-	if len(s) >= 2 {
-		if (s[0] == '"' && s[len(s)-1] == '"') || (s[0] == '\'' && s[len(s)-1] == '\'') {
-			return s[1 : len(s)-1]
+// parseValue strips one layer of matching surrounding single or double quotes while
+// rejecting unterminated opening quotes (e.g. multi-line PEM values or trailing text
+// after a closing quote). Content inside quotes is kept completely literal.
+func parseValue(rawVal string, lineNum int) (string, error) {
+	if len(rawVal) > 0 && (rawVal[0] == '"' || rawVal[0] == '\'') {
+		if len(rawVal) < 2 || rawVal[len(rawVal)-1] != rawVal[0] {
+			return "", fmt.Errorf("line %d: unterminated quote (multi-line values are not supported)", lineNum)
 		}
+		return rawVal[1 : len(rawVal)-1], nil
 	}
-	return s
+	return rawVal, nil
 }
 
 // ParseFile reads and parses an env file at path.
 // If the file does not exist, it returns (nil, false, nil).
 // Returned errors never include secret values.
 func ParseFile(path string) ([]Entry, bool, error) {
+	return parseFileWithDisplay(path, path)
+}
+
+func parseFileWithDisplay(path, displayPath string) ([]Entry, bool, error) {
+	if displayPath == "" {
+		displayPath = path
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, false, nil
 		}
-		return nil, false, fmt.Errorf("opening env file %s: %w", path, err)
+		return nil, false, fmt.Errorf("opening env file %s: %w", displayPath, err)
 	}
 	defer f.Close()
 
 	entries, err := Parse(f)
 	if err != nil {
-		return nil, true, fmt.Errorf("%s: %w", path, err)
+		return nil, true, fmt.Errorf("%s: %w", displayPath, err)
 	}
 	return entries, true, nil
 }
 
 // ParseFlag parses a CLI -e NAME=VALUE argument.
-// Returned errors never include the value portion.
+// Returned errors never echo the argument or value.
 func ParseFlag(raw string) (Entry, error) {
 	eqIdx := strings.IndexByte(raw, '=')
 	if eqIdx < 0 {
-		return Entry{}, fmt.Errorf("invalid -e argument %q: expected NAME=VALUE", raw)
+		return Entry{}, fmt.Errorf("invalid -e argument: expected NAME=VALUE")
 	}
 	key := strings.TrimSpace(raw[:eqIdx])
 	if key == "" {
 		return Entry{}, fmt.Errorf("invalid -e argument: empty variable name")
 	}
 	if !ValidName(key) {
-		return Entry{}, fmt.Errorf("invalid -e variable name %q", key)
+		return Entry{}, fmt.Errorf("invalid -e argument: invalid variable name")
+	}
+	if IsReservedName(key) {
+		return Entry{}, fmt.Errorf("invalid -e argument: %s is managed by glovebox and cannot be overridden", key)
 	}
 	return Entry{
 		Key:   key,
@@ -256,6 +317,9 @@ func ParseFlag(raw string) (Entry, error) {
 //  2. Project env file (<project>/.glovebox/env)
 //  3. Global env file (~/.glovebox/env)
 //  4. PassthroughNames from host environment (non-empty values only)
+//
+// An explicit empty assignment (KEY=) in an env file or -e flag overrides lower-precedence
+// sources (including non-empty host passthrough values) with an empty string.
 func Resolve(opts ResolveOptions) (*Resolution, error) {
 	lookupEnv := opts.LookupEnv
 	if lookupEnv == nil {
@@ -287,6 +351,9 @@ func Resolve(opts ResolveOptions) (*Resolution, error) {
 
 	// 4. Lowest precedence: passthrough_env from host environment (non-empty only)
 	for _, name := range opts.PassthroughNames {
+		if IsReservedName(name) {
+			continue
+		}
 		if val, ok := lookupEnv(name); ok && val != "" {
 			res.Values[name] = val
 			res.Sources[name] = SourceHost
@@ -298,13 +365,14 @@ func Resolve(opts ResolveOptions) (*Resolution, error) {
 
 	// 3. Global env file (~/.glovebox/env)
 	if globalPath != "" {
-		entries, exists, err := ParseFile(globalPath)
+		dispGlobal := displayPath(globalPath)
+		entries, exists, err := parseFileWithDisplay(globalPath, dispGlobal)
 		if err != nil {
 			return nil, err
 		}
 		if exists {
 			if opts.CheckWarnings {
-				if w := CheckPermissions(globalPath, displayPath(globalPath)); w != "" {
+				if w := CheckPermissions(globalPath, dispGlobal); w != "" {
 					res.Warnings = append(res.Warnings, w)
 				}
 			}
@@ -319,16 +387,17 @@ func Resolve(opts ResolveOptions) (*Resolution, error) {
 
 	// 2. Project env file (<project>/.glovebox/env)
 	if projectPath != "" {
-		entries, exists, err := ParseFile(projectPath)
+		dispProj := displayPath(projectPath)
+		entries, exists, err := parseFileWithDisplay(projectPath, dispProj)
 		if err != nil {
 			return nil, err
 		}
 		if exists {
 			if opts.CheckWarnings {
-				if w := CheckPermissions(projectPath, displayPath(projectPath)); w != "" {
+				if w := CheckPermissions(projectPath, dispProj); w != "" {
 					res.Warnings = append(res.Warnings, w)
 				}
-				if w := CheckGitSafety(opts.ProjectDir, projectPath, displayPath(projectPath)); w != "" {
+				if w := CheckGitSafety(opts.ProjectDir, projectPath, dispProj); w != "" {
 					res.Warnings = append(res.Warnings, w)
 				}
 			}
@@ -343,6 +412,9 @@ func Resolve(opts ResolveOptions) (*Resolution, error) {
 
 	// 1. Highest precedence: CLI -e NAME=VALUE overrides
 	for _, e := range opts.CLIOverrides {
+		if IsReservedName(e.Key) {
+			return nil, fmt.Errorf("invalid -e argument: %s is managed by glovebox and cannot be overridden", e.Key)
+		}
 		res.Values[e.Key] = e.Value
 		res.Sources[e.Key] = SourceCLI
 	}

@@ -64,7 +64,7 @@ Glovebox injects secrets and environment variables into containers from four sou
 
 Env files are the preferred way to provide API keys (such as `ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY`, or `OPENAI_API_KEY`) without exporting them into every process on your host.
 
-**Format:** Plain `KEY=VALUE` lines, `#` comment lines, and blank lines ignored. Optional matching surrounding single or double quotes are stripped from values. No variable interpolation or command substitution is performed.
+**Format:** Plain `KEY=VALUE` lines (optional leading `export ` prefix and UTF-8 BOM accepted), full `#` comment lines, and blank lines ignored. Optional matching surrounding single or double quotes are stripped from values; unterminated opening quotes (multi-line values) are rejected. No variable interpolation, command substitution, or inline `#` stripping is performed—`#` inside an unquoted value is kept literal so secrets containing `#` are never truncated. An explicit empty assignment (`KEY=`) in an env file overrides a lower-precedence value (including host `passthrough_env`) with an empty string. Reserved internal variables (`MISE_TRUSTED_CONFIG_PATHS`) cannot be overridden.
 
 ```bash
 # ~/.glovebox/env (chmod 600)

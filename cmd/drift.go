@@ -214,6 +214,17 @@ func checkContainerDrift(projectDir string, state *runtime.ContainerState, curre
 	desiredEnv := envRes.Values
 	desiredKeys := envRes.Keys()
 
+	// Exempt keys intentionally set via `glovebox run -e` so one-off overrides on a
+	// persistent container do not trigger permanent drift warnings on subsequent runs.
+	cliSet := make(map[string]bool)
+	if cliVal, ok := state.Labels[runtime.CLIEnvLabel]; ok {
+		for _, raw := range strings.Split(cliVal, ",") {
+			if k := strings.TrimSpace(raw); k != "" {
+				cliSet[k] = true
+			}
+		}
+	}
+
 	labelVal, hasLabel := state.Labels[runtime.PassthroughEnvLabel]
 	if hasLabel {
 		stampedSet := make(map[string]bool)
@@ -228,6 +239,9 @@ func checkContainerDrift(projectDir string, state *runtime.ContainerState, curre
 		sort.Strings(stampedKeys)
 
 		for _, k := range desiredKeys {
+			if cliSet[k] {
+				continue
+			}
 			hostVal := desiredEnv[k]
 			cVal, inEnv := state.Env[k]
 			if !stampedSet[k] || !inEnv {
@@ -237,6 +251,9 @@ func checkContainerDrift(projectDir string, state *runtime.ContainerState, curre
 			}
 		}
 		for _, k := range stampedKeys {
+			if cliSet[k] {
+				continue
+			}
 			if _, stillDesired := desiredEnv[k]; !stillDesired {
 				d.RemovedEnv = append(d.RemovedEnv, k)
 			}

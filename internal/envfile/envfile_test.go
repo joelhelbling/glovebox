@@ -11,26 +11,31 @@ import (
 )
 
 func TestParse(t *testing.T) {
-	t.Run("valid entries, comments, blank lines, quotes, and literal values", func(t *testing.T) {
-		input := strings.Join([]string{
+	t.Run("valid entries, comments, blank lines, quotes, BOM, export, and literal values", func(t *testing.T) {
+		longToken := strings.Repeat("a", 100*1024)
+		input := "\uFEFF" + strings.Join([]string{
 			"# Comment line",
 			"   # Indented comment",
 			"",
 			"   ",
 			"PLAIN=abc123",
+			"export EXPORTED=exp_val",
+			"export\tTAB_EXPORT=\"tab val\"",
 			"DOUBLE=\"hello world\"",
 			"SINGLE='hello world'",
 			"NO_INTERP=\"$HOME ${USER} $(whoami) `id`\"",
 			"NO_INTERP_SINGLE='$HOME $(whoami)'",
 			"WITH_EQUALS=base64==token=1",
 			"WITH_HASH=pass#word#123",
+			"TRAILING_HASH=value # not stripped",
 			"EMPTY=",
 			"EMPTY_QUOTED=\"\"",
+			"QUOTED_EQ=\"=\"",
 			"CRLF_KEY=crlf_val\r",
 			"DUP=first",
 			"DUP=second",
 			"  SPACED_KEY =  trimmed_val  ",
-			"UNMATCHED_QUOTE=\"kept",
+			"LONG_TOKEN=" + longToken,
 		}, "\n")
 
 		entries, err := Parse(strings.NewReader(input))
@@ -43,19 +48,23 @@ func TestParse(t *testing.T) {
 			val string
 		}{
 			{"PLAIN", "abc123"},
+			{"EXPORTED", "exp_val"},
+			{"TAB_EXPORT", "tab val"},
 			{"DOUBLE", "hello world"},
 			{"SINGLE", "hello world"},
 			{"NO_INTERP", "$HOME ${USER} $(whoami) `id`"},
 			{"NO_INTERP_SINGLE", "$HOME $(whoami)"},
 			{"WITH_EQUALS", "base64==token=1"},
 			{"WITH_HASH", "pass#word#123"},
+			{"TRAILING_HASH", "value # not stripped"},
 			{"EMPTY", ""},
 			{"EMPTY_QUOTED", ""},
+			{"QUOTED_EQ", "="},
 			{"CRLF_KEY", "crlf_val"},
 			{"DUP", "first"},
 			{"DUP", "second"},
 			{"SPACED_KEY", "trimmed_val"},
-			{"UNMATCHED_QUOTE", "\"kept"},
+			{"LONG_TOKEN", longToken},
 		}
 
 		if len(entries) != len(want) {
@@ -63,21 +72,57 @@ func TestParse(t *testing.T) {
 		}
 		for i, w := range want {
 			if entries[i].Key != w.key || entries[i].Value != w.val {
-				t.Errorf("entry[%d] = (%q, %q), want (%q, %q)", i, entries[i].Key, entries[i].Value, w.key, w.val)
+				t.Errorf("entry[%d] = (%q, len=%d), want (%q, len=%d)", i, entries[i].Key, len(entries[i].Value), w.key, len(w.val))
 			}
 		}
 	})
 
-	t.Run("malformed lines return errors without leaking secret values", func(t *testing.T) {
-		secret := "SUPER_SECRET_TOKEN_VALUE_999"
+	t.Run("malformed lines, bare base64 tokens, and multi-line values fail without echoing any part of line", func(t *testing.T) {
 		cases := []struct {
-			name  string
-			input string
+			name    string
+			input   string
+			secrets []string
 		}{
-			{name: "missing equals", input: secret + "\n"},
-			{name: "empty key", input: "=" + secret + "\n"},
-			{name: "invalid key", input: "123BAD=" + secret + "\n"},
-			{name: "hyphen in key", input: "BAD-KEY=" + secret + "\n"},
+			{
+				name:    "missing equals",
+				input:   "SUPER_SECRET_TOKEN_VALUE_999\n",
+				secrets: []string{"SUPER_SECRET_TOKEN_VALUE_999"},
+			},
+			{
+				name:    "empty key",
+				input:   "=SUPER_SECRET_TOKEN_VALUE_999\n",
+				secrets: []string{"SUPER_SECRET_TOKEN_VALUE_999"},
+			},
+			{
+				name:    "invalid key with slash and equals",
+				input:   "sk-abc/def=SUPER_SECRET_999\n",
+				secrets: []string{"sk-abc/def", "SUPER_SECRET_999"},
+			},
+			{
+				name:    "bearer token with space and equals",
+				input:   "Bearer secret_tok_abc=123\n",
+				secrets: []string{"Bearer", "secret_tok_abc", "123"},
+			},
+			{
+				name:    "bare base64 token ending in double equals",
+				input:   "c2VjcmV0dG9rZW52YWx1ZQ==\n",
+				secrets: []string{"c2VjcmV0dG9rZW52YWx1ZQ"},
+			},
+			{
+				name:    "2-line PEM-like quoted value",
+				input:   "PEM_KEY=\"-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG==\n-----END PRIVATE KEY-----\"\n",
+				secrets: []string{"BEGIN PRIVATE KEY", "MIIEvQIBADANBgkqhkiG"},
+			},
+			{
+				name:    "unterminated opening quote",
+				input:   "API_KEY=\"unterminated_secret_val\n",
+				secrets: []string{"unterminated_secret_val"},
+			},
+			{
+				name:    "quoted value with trailing comment rejected",
+				input:   "API_KEY=\"secret_val\" # trailing comment\n",
+				secrets: []string{"secret_val", "trailing comment"},
+			},
 		}
 
 		for _, tc := range cases {
@@ -86,10 +131,18 @@ func TestParse(t *testing.T) {
 				if err == nil {
 					t.Fatal("expected parse error, got nil")
 				}
-				if strings.Contains(err.Error(), secret) {
-					t.Errorf("error leaked secret value: %v", err)
+				for _, s := range tc.secrets {
+					if strings.Contains(err.Error(), s) {
+						t.Errorf("error leaked %q: %v", s, err)
+					}
 				}
 			})
+		}
+	})
+
+	t.Run("reserved glovebox variable name is rejected", func(t *testing.T) {
+		if _, err := Parse(strings.NewReader("MISE_TRUSTED_CONFIG_PATHS=/foo\n")); err == nil {
+			t.Fatal("expected error for reserved MISE_TRUSTED_CONFIG_PATHS")
 		}
 	})
 
@@ -124,15 +177,18 @@ func TestParseFlag(t *testing.T) {
 	}
 
 	secret := "FLAG_SECRET_VALUE_777"
-	for _, raw := range []string{"NO_EQUALS", "=" + secret, "1BAD=" + secret} {
+	for _, raw := range []string{"sk-pasted-secret-" + secret, "=" + secret, "1BAD=" + secret, "BAD-KEY=" + secret} {
 		_, err := ParseFlag(raw)
 		if err == nil {
 			t.Errorf("ParseFlag(%q): expected error", raw)
 			continue
 		}
-		if strings.Contains(err.Error(), secret) {
-			t.Errorf("ParseFlag(%q) error leaked secret: %v", raw, err)
+		if strings.Contains(err.Error(), secret) || strings.Contains(err.Error(), "sk-pasted-secret") || strings.Contains(err.Error(), "1BAD") {
+			t.Errorf("ParseFlag(%q) error leaked input: %v", raw, err)
 		}
+	}
+	if _, err := ParseFlag("MISE_TRUSTED_CONFIG_PATHS=/foo"); err == nil {
+		t.Error("ParseFlag should reject reserved MISE_TRUSTED_CONFIG_PATHS")
 	}
 }
 
@@ -254,6 +310,52 @@ func TestResolvePrecedenceAndScoping(t *testing.T) {
 	}
 	if resB.Values["GLOBAL_AND_PROJ"] != "from-global" {
 		t.Errorf("projectB GLOBAL_AND_PROJ = %q, want from-global", resB.Values["GLOBAL_AND_PROJ"])
+	}
+
+	// Verify explicit empty KEY= in env file overrides non-empty host passthrough with ""
+	emptyEnvPath := filepath.Join(t.TempDir(), "empty-override.env")
+	if err := os.WriteFile(emptyEnvPath, []byte("HOST_ONLY=\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	resEmpty, err := Resolve(ResolveOptions{
+		GlobalEnvPath:    emptyEnvPath,
+		PassthroughNames: []string{"HOST_ONLY", "MISE_TRUSTED_CONFIG_PATHS"},
+		LookupEnv: func(k string) (string, bool) {
+			if k == "HOST_ONLY" {
+				return "host-secret", true
+			}
+			if k == "MISE_TRUSTED_CONFIG_PATHS" {
+				return "/custom", true
+			}
+			return "", false
+		},
+	})
+	if err != nil {
+		t.Fatalf("Resolve(empty override) error: %v", err)
+	}
+	if val, ok := resEmpty.Values["HOST_ONLY"]; !ok || val != "" {
+		t.Errorf("expected KEY= in env file to override host passthrough with empty string, got (%q, %v)", val, ok)
+	}
+	if resEmpty.Sources["HOST_ONLY"] != SourceGlobal {
+		t.Errorf("expected SourceGlobal for empty override, got %q", resEmpty.Sources["HOST_ONLY"])
+	}
+	if _, ok := resEmpty.Values["MISE_TRUSTED_CONFIG_PATHS"]; ok {
+		t.Error("reserved MISE_TRUSTED_CONFIG_PATHS must be ignored from passthrough_env")
+	}
+
+	// Verify DisplayPath is used in ParseFile errors
+	badEnvPath := filepath.Join(tmpHome, ".glovebox", "bad.env")
+	if err := os.WriteFile(badEnvPath, []byte("not-valid-line\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	_, parseErr := Resolve(ResolveOptions{
+		GlobalEnvPath: badEnvPath,
+		DisplayPath: func(p string) string {
+			return strings.Replace(p, tmpHome, "~", 1)
+		},
+	})
+	if parseErr == nil || !strings.HasPrefix(parseErr.Error(), "~/.glovebox/bad.env: line 1:") {
+		t.Errorf("expected collapsed path in parse error, got: %v", parseErr)
 	}
 }
 

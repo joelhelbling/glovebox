@@ -483,4 +483,48 @@ func TestCheckContainerDriftBidirectionalAndLegacy(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("exempts -e CLI overrides stamped in CLIEnvLabel from permanent drift warnings", func(t *testing.T) {
+		tmpHome3 := t.TempDir()
+		t.Setenv("HOME", tmpHome3)
+
+		globalEnvPath := filepath.Join(tmpHome3, ".glovebox", "env")
+		if err := os.MkdirAll(filepath.Dir(globalEnvPath), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(globalEnvPath, []byte("REAL_KEY=file-val\nOTHER_KEY=new-file-val\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+
+		projDir3 := filepath.Join(t.TempDir(), "cli-exempt-app")
+		// Container was created with `-e REAL_KEY=cli-override -e ONE_OFF=temp`
+		st := &runtime.ContainerState{
+			Exists:      true,
+			ImageDigest: "sha256:same",
+			Env: map[string]string{
+				"REAL_KEY":  "cli-override",
+				"ONE_OFF":   "temp",
+				"OTHER_KEY": "old-file-val",
+			},
+			Labels: map[string]string{
+				runtime.PassthroughEnvLabel: "ONE_OFF,OTHER_KEY,REAL_KEY",
+				runtime.CLIEnvLabel:         "ONE_OFF,REAL_KEY",
+			},
+		}
+
+		d := checkContainerDrift(projDir3, st, "sha256:same")
+		if len(d.AddedEnv) != 0 || len(d.RemovedEnv) != 0 {
+			t.Errorf("expected no added/removed drift for exempted -e keys, got added=%v removed=%v", d.AddedEnv, d.RemovedEnv)
+		}
+		if d.FormatEnvSummary() != "changed: OTHER_KEY" {
+			t.Errorf("expected only non-CLI OTHER_KEY drift, got %q", d.FormatEnvSummary())
+		}
+
+		// When OTHER_KEY matches, container has zero drift despite -e overrides
+		st.Env["OTHER_KEY"] = "new-file-val"
+		dClean := checkContainerDrift(projDir3, st, "sha256:same")
+		if dClean.HasEnvDrift() {
+			t.Errorf("expected no drift when only -e overrides differ, got %q", dClean.FormatEnvSummary())
+		}
+	})
 }

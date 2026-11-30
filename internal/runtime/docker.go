@@ -174,7 +174,9 @@ func dockerRunArgs(ttyFlag string, cfg RunConfig) []string {
 	}
 	sort.Strings(keys)
 	for _, key := range keys {
-		args = append(args, "-e", fmt.Sprintf("%s=%s", key, cfg.Env[key]))
+		// Pass variable name only on argv; values are supplied via exec.Cmd.Env so they
+		// are never exposed in world-readable process listings (ps / /proc/<pid>/cmdline).
+		args = append(args, "-e", key)
 	}
 
 	args = append(args, cfg.ImageName)
@@ -204,6 +206,7 @@ func (d *DockerRuntime) CreateDetached(cfg RunConfig) error {
 	args[0] = "create"
 
 	cmd := exec.Command("docker", args...)
+	cmd.Env = mergeChildEnv(os.Environ(), cfg.Env)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
@@ -364,6 +367,7 @@ func (d *DockerRuntime) stopQuickly(name string) error {
 func (d *DockerRuntime) RunInteractive(cfg RunConfig) error {
 	args := d.buildRunArgs(cfg)
 	cmd := exec.Command("docker", args...)
+	cmd.Env = mergeChildEnv(os.Environ(), cfg.Env)
 	cmd.Stdin = d.io.Stdin
 	cmd.Stdout = d.io.Stdout
 	cmd.Stderr = d.io.Stderr

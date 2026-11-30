@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"os"
 	"os/exec"
 	"sort"
 	"strings"
@@ -319,7 +320,9 @@ func appleRunArgs(ttyFlag string, cfg RunConfig) []string {
 	}
 	sort.Strings(keys)
 	for _, key := range keys {
-		args = append(args, "-e", fmt.Sprintf("%s=%s", key, cfg.Env[key]))
+		// Pass variable name only on argv; values are supplied via exec.Cmd.Env so they
+		// are never exposed in process listings.
+		args = append(args, "-e", key)
 	}
 
 	args = append(args, cfg.ImageName)
@@ -377,6 +380,7 @@ func (a *AppleRuntime) ExecCommand(name, workspacePath string, argv []string) er
 func (a *AppleRuntime) RunInteractive(cfg RunConfig) error {
 	args := a.buildRunArgs(cfg)
 	cmd := exec.Command("container", args...)
+	cmd.Env = mergeChildEnv(os.Environ(), cfg.Env)
 	cmd.Stdin = a.io.Stdin
 	cmd.Stdout = a.io.Stdout
 	cmd.Stderr = a.io.Stderr

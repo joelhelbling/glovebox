@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -154,8 +155,13 @@ func signalStatus(sig os.Signal) int {
 }
 
 // PassthroughEnvLabel is the container label storing the comma-separated sorted list of
-// passthrough_env variable names injected at container creation time.
+// injected variable names recorded at container creation time (by name only, never values).
 const PassthroughEnvLabel = "glovebox.passthrough_env"
+
+// CLIEnvLabel stores the comma-separated sorted list of variable names injected via
+// `glovebox run -e` (by name only, never values), so env drift detection exempts
+// intentional one-off overrides from permanent drift warnings.
+const CLIEnvLabel = "glovebox.cli_env"
 
 // Runtime abstracts a container runtime.
 type Runtime interface {
@@ -307,6 +313,34 @@ func parseEnvList(entries []string) map[string]string {
 		env[k] = v
 	}
 	return env
+}
+
+// mergeChildEnv returns a child process environment based on base with overrides applied.
+// Existing entries in base whose keys appear in overrides are replaced so resolved values
+// always win and secret values are passed via the child environment instead of CLI argv.
+func mergeChildEnv(base []string, overrides map[string]string) []string {
+	if len(overrides) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(base)+len(overrides))
+	for _, entry := range base {
+		k, _, ok := strings.Cut(entry, "=")
+		if ok {
+			if _, overridden := overrides[k]; overridden {
+				continue
+			}
+		}
+		out = append(out, entry)
+	}
+	keys := make([]string, 0, len(overrides))
+	for k := range overrides {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		out = append(out, fmt.Sprintf("%s=%s", k, overrides[k]))
+	}
+	return out
 }
 
 // resolveAttachShell selects the shell to use when attaching to a running container.
