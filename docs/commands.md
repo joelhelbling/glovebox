@@ -92,9 +92,14 @@ Generates the Dockerfile without building the image. Useful for debugging or cus
 
 Starts a Glovebox session. If no directory is specified, uses the current directory.
 
+Flags:
+- `-e, --env NAME=VALUE` (repeatable) — Inject or override an environment variable for a new container (highest precedence over `.glovebox/env`, `~/.glovebox/env`, and `passthrough_env`). On an existing container, reports that `--fresh` is required so the flag is never silently ignored.
+- `--fresh` — Recreate the project's persistent container from the current image (`-y`/`--yes` to skip confirmation).
+- `--rm` — Run an ephemeral container removed on exit.
+
 Behavior:
 - **No base profile yet**: Prompts to run `glovebox init --base` right away, then automatically builds `glovebox:base` if needed and starts your session
-- **First run**: Creates a new container from the appropriate image
+- **First run**: Creates a new container from the appropriate image and injects secrets from `~/.glovebox/env`, `.glovebox/env`, `passthrough_env`, and `-e` flags
 - **Subsequent runs**: Starts the existing container, preserving any changes
 - **On exit**: Shows a summary of filesystem changes (if any)
 

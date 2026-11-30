@@ -421,4 +421,66 @@ func TestCheckContainerDriftBidirectionalAndLegacy(t *testing.T) {
 			t.Errorf("got %q, want %q", d.FormatEnvSummary(), "added: NEW_KEY")
 		}
 	})
+
+	t.Run("detects added, removed, and changed keys from global and project env files without leaking values", func(t *testing.T) {
+		tmpHome2 := t.TempDir()
+		t.Setenv("HOME", tmpHome2)
+
+		globalEnvPath := filepath.Join(tmpHome2, ".glovebox", "env")
+		if err := os.MkdirAll(filepath.Dir(globalEnvPath), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(globalEnvPath, []byte(
+			"GLOBAL_CHANGED=new-global-secret-xyz\nGLOBAL_ADDED=brand-new-global-abc\nSHARED_KEY=global-val\n",
+		), 0600); err != nil {
+			t.Fatal(err)
+		}
+
+		projDir2 := filepath.Join(t.TempDir(), "env-drift-app")
+		projEnvPath := filepath.Join(projDir2, ".glovebox", "env")
+		if err := os.MkdirAll(filepath.Dir(projEnvPath), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(projEnvPath, []byte(
+			"SHARED_KEY=project-override-secret-999\nPROJ_ADDED=project-new-secret-888\n",
+		), 0600); err != nil {
+			t.Fatal(err)
+		}
+
+		st := &runtime.ContainerState{
+			Exists:      true,
+			ImageDigest: "sha256:same",
+			Env: map[string]string{
+				"GLOBAL_CHANGED": "old-global-secret-111",
+				"SHARED_KEY":     "global-val",
+				"REMOVED_SECRET": "old-removed-secret-222",
+			},
+			Labels: map[string]string{
+				runtime.PassthroughEnvLabel: "GLOBAL_CHANGED,REMOVED_SECRET,SHARED_KEY",
+			},
+		}
+
+		d := checkContainerDrift(projDir2, st, "sha256:same")
+		if !d.HasEnvDrift() {
+			t.Fatal("expected env drift to be detected")
+		}
+		summary := d.FormatEnvSummary()
+		if !strings.Contains(summary, "added: GLOBAL_ADDED, PROJ_ADDED") ||
+			!strings.Contains(summary, "removed: REMOVED_SECRET") ||
+			!strings.Contains(summary, "changed: GLOBAL_CHANGED, SHARED_KEY") {
+			t.Errorf("unexpected env drift summary: %q", summary)
+		}
+		for _, secret := range []string{
+			"new-global-secret-xyz",
+			"brand-new-global-abc",
+			"project-override-secret-999",
+			"project-new-secret-888",
+			"old-global-secret-111",
+			"old-removed-secret-222",
+		} {
+			if strings.Contains(summary, secret) {
+				t.Errorf("env drift summary leaked secret %q: %q", secret, summary)
+			}
+		}
+	})
 }

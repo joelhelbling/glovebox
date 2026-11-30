@@ -4,6 +4,8 @@ import (
 	"bufio"
 	"errors"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -623,5 +625,63 @@ func TestFormatInitModDescription(t *testing.T) {
 				t.Errorf("formatInitModDescription(%q, %q) = %q, want %q", tt.modID, tt.desc, got, tt.expect)
 			}
 		})
+	}
+}
+
+func TestInitProjectAddsGitignoreAndHintsEnvFiles(t *testing.T) {
+	resetInitGlobals(t)
+	tmpHome := t.TempDir()
+	t.Setenv("HOME", tmpHome)
+
+	// Set up base profile
+	gp := profile.NewProfile()
+	gp.Mods = []string{"os/ubuntu", "shells/bash"}
+	globalPath, _ := profile.GlobalPath()
+	if err := gp.SaveTo(globalPath); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create a git repository for the project
+	projDir := t.TempDir()
+	if out, err := exec.Command("git", "init", "-q", projDir).CombinedOutput(); err != nil {
+		t.Fatalf("git init failed: %v (%s)", err, string(out))
+	}
+
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(projDir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+	initBase = false
+	initMods = []string{"ai/claude-code"}
+	initYes = true
+	promptReader = strings.NewReader("")
+
+	out, err := captureStdout(t, func() error {
+		return runInit(nil, nil)
+	})
+	if err != nil {
+		t.Fatalf("runInit() error: %v", err)
+	}
+
+	// Verify .glovebox/env was added to .gitignore
+	gitignoreBytes, err := os.ReadFile(filepath.Join(projDir, ".gitignore"))
+	if err != nil {
+		t.Fatalf("expected .gitignore to be created, got error: %v", err)
+	}
+	if !strings.Contains(string(gitignoreBytes), ".glovebox/env") {
+		t.Errorf("expected .gitignore to contain .glovebox/env, got:\n%s", string(gitignoreBytes))
+	}
+
+	// Verify output mentions env files and .gitignore
+	if !strings.Contains(out, ".glovebox/env") {
+		t.Errorf("expected init output to mention .glovebox/env, got:\n%s", out)
+	}
+	if !strings.Contains(out, "ANTHROPIC_API_KEY") {
+		t.Errorf("expected init output to hint ANTHROPIC_API_KEY, got:\n%s", out)
 	}
 }

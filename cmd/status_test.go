@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -833,5 +834,87 @@ func TestStatusContainerChangesFilteringAndAgreement(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestStatusSecretsDisplayAndSafetyWarnings(t *testing.T) {
+	origRT := rt
+	rt = &stubRuntime{id: "docker", name: "Docker"}
+	t.Cleanup(func() { rt = origRT })
+
+	tmpHome := t.TempDir()
+	t.Setenv("HOME", tmpHome)
+
+	globalSecret := "SUPER_SECRET_GLOBAL_KEY_111"
+	projectSecret := "SUPER_SECRET_PROJECT_KEY_222"
+	overrideSecret := "SUPER_SECRET_OVERRIDE_KEY_333"
+
+	globalEnvPath := filepath.Join(tmpHome, ".glovebox", "env")
+	if err := os.MkdirAll(filepath.Dir(globalEnvPath), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(globalEnvPath, []byte(
+		"GLOBAL_ONLY="+globalSecret+"\nSHARED_KEY="+globalSecret+"\n",
+	), 0644); err != nil { // intentionally loose perms to trigger warning
+		t.Fatal(err)
+	}
+
+	projectDir := filepath.Join(t.TempDir(), "my-repo")
+	if err := os.MkdirAll(projectDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("git", "init", "-q", projectDir).CombinedOutput(); err != nil {
+		t.Fatalf("git init failed: %v (%s)", err, string(out))
+	}
+
+	projEnvPath := filepath.Join(projectDir, ".glovebox", "env")
+	if err := os.MkdirAll(filepath.Dir(projEnvPath), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(projEnvPath, []byte(
+		"PROJECT_ONLY="+projectSecret+"\nSHARED_KEY="+overrideSecret+"\n",
+	), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	sec := buildContainerSection(projectDir, nil)
+	rendered := ui.NewStatus().Render([]ui.StatusSection{sec})
+
+	// Never leak any secret value in status output
+	for _, secret := range []string{globalSecret, projectSecret, overrideSecret} {
+		if strings.Contains(rendered, secret) {
+			t.Errorf("status output leaked secret %q:\n%s", secret, rendered)
+		}
+	}
+
+	var foundHeader, foundGlobal, foundProject, foundShared, foundPermWarn, foundGitWarn bool
+	for _, item := range sec.Items {
+		if item.Label == "Secrets" && item.Value == "3 configured" {
+			foundHeader = true
+		}
+		if item.IsList && item.Value == "GLOBAL_ONLY (global file)" {
+			foundGlobal = true
+		}
+		if item.IsList && item.Value == "PROJECT_ONLY (project file)" {
+			foundProject = true
+		}
+		if item.IsList && item.Value == "SHARED_KEY (project file)" {
+			foundShared = true
+		}
+		if item.Status == ui.StatusWarning && strings.Contains(item.Value, "chmod 600") {
+			foundPermWarn = true
+		}
+		if item.Status == ui.StatusWarning && strings.Contains(item.Value, "not ignored by git") {
+			foundGitWarn = true
+		}
+	}
+	if !foundHeader || !foundGlobal || !foundProject || !foundShared {
+		t.Errorf("expected Secrets header and 3 source-attributed items, got:\n%s\nitems=%+v", rendered, sec.Items)
+	}
+	if !foundPermWarn {
+		t.Errorf("expected permission warning suggesting chmod 600, got items: %+v", sec.Items)
+	}
+	if !foundGitWarn {
+		t.Errorf("expected git not-ignored warning, got items: %+v", sec.Items)
 	}
 }

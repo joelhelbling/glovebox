@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/joelhelbling/glovebox/internal/envfile"
 	"github.com/joelhelbling/glovebox/internal/mod"
 	"github.com/joelhelbling/glovebox/internal/profile"
 	"github.com/spf13/cobra"
@@ -132,6 +133,15 @@ func runAdd(cmd *cobra.Command, args []string) error {
 			}
 		}
 	}
+	resolveDir := ""
+	if !addBase {
+		resolveDir = cwd
+	}
+	if res, err := envfile.Resolve(envfile.ResolveOptions{ProjectDir: resolveDir}); err == nil {
+		for _, v := range res.FileVars {
+			existingEnv[v.Name] = true
+		}
+	}
 	for _, entry := range added {
 		if len(entry.mod.SuggestedEnv) == 0 {
 			continue
@@ -143,8 +153,13 @@ func runAdd(cmd *cobra.Command, args []string) error {
 			}
 		}
 		if len(missing) > 0 {
-			colorYellow.Printf("Hint: %s uses %s. Add to 'passthrough_env' in %s if needed.\n",
-				entry.id, strings.Join(missing, ", "), collapsePath(p.Path))
+			if p.IsGlobal {
+				colorYellow.Printf("Hint: %s uses %s. Put keys in ~/.glovebox/env (chmod 600), or add to 'passthrough_env' in %s.\n",
+					entry.id, strings.Join(missing, ", "), collapsePath(p.Path))
+			} else {
+				colorYellow.Printf("Hint: %s uses %s. Put keys in ~/.glovebox/env or .glovebox/env (chmod 600, keep .glovebox/env in .gitignore), or add to 'passthrough_env' in %s.\n",
+					entry.id, strings.Join(missing, ", "), collapsePath(p.Path))
+			}
 		}
 	}
 
