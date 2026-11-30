@@ -7,6 +7,8 @@ provides:
   - gemini-cli
 suggested_env:
   - GEMINI_API_KEY
+persist:
+  - ~/.gemini
 
 run_as_user: |
   npm install -g @google/gemini-cli

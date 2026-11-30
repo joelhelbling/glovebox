@@ -7,6 +7,10 @@ provides:
   - claude-code
 suggested_env:
   - ANTHROPIC_API_KEY
+persist:
+  - ~/.claude
+env:
+  CLAUDE_CONFIG_DIR: /home/dev/.claude
 
 run_as_user: |
   curl -fsSL https://claude.ai/install.sh | bash

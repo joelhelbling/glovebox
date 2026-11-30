@@ -650,6 +650,81 @@ func TestEffectivePassthroughEnv(t *testing.T) {
 	})
 }
 
+func TestIsolateStateRoundTripAndEffective(t *testing.T) {
+	tmpHome := t.TempDir()
+	t.Setenv("HOME", tmpHome)
+
+	t.Run("isolate_state round-trips through YAML and defaults false", func(t *testing.T) {
+		projectDir := t.TempDir()
+		profilePath := ProjectPath(projectDir)
+
+		p := NewProfile()
+		p.Mods = []string{"ai/claude-code"}
+		p.IsolateState = true
+		if err := p.SaveTo(profilePath); err != nil {
+			t.Fatalf("SaveTo() error: %v", err)
+		}
+
+		loaded, err := Load(profilePath)
+		if err != nil {
+			t.Fatalf("Load() error: %v", err)
+		}
+		if !loaded.IsolateState {
+			t.Error("expected loaded IsolateState=true")
+		}
+
+		eff, err := EffectiveIsolateState(projectDir)
+		if err != nil {
+			t.Fatalf("EffectiveIsolateState() error: %v", err)
+		}
+		if !eff {
+			t.Error("expected EffectiveIsolateState=true for project with isolate_state: true")
+		}
+	})
+
+	t.Run("project isolate_state=false overrides global and defaults false when unset", func(t *testing.T) {
+		projectDir := t.TempDir()
+		eff, err := EffectiveIsolateState(projectDir)
+		if err != nil {
+			t.Fatalf("EffectiveIsolateState() error: %v", err)
+		}
+		if eff {
+			t.Error("expected EffectiveIsolateState=false when no profiles exist")
+		}
+
+		globalPath, err := GlobalPath()
+		if err != nil {
+			t.Fatal(err)
+		}
+		gp := NewProfile()
+		gp.IsolateState = true
+		if err := gp.SaveTo(globalPath); err != nil {
+			t.Fatal(err)
+		}
+
+		eff, err = EffectiveIsolateState(projectDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !eff {
+			t.Error("expected EffectiveIsolateState to fall back to global profile")
+		}
+
+		pp := NewProfile()
+		pp.IsolateState = false
+		if err := pp.SaveTo(ProjectPath(projectDir)); err != nil {
+			t.Fatal(err)
+		}
+		eff, err = EffectiveIsolateState(projectDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if eff {
+			t.Error("expected project profile isolate_state=false to take precedence")
+		}
+	})
+}
+
 // Helper function
 func containsString(s, substr string) bool {
 	return len(s) >= len(substr) && findSubstring(s, substr)

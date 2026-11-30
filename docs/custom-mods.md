@@ -63,6 +63,10 @@ env:
 suggested_env:
   - MY_API_KEY
 
+# Directories under ~/ to persist across containers under ~/.glovebox/state/ (optional, directories only)
+persist:
+  - ~/.my-tool
+
 # Set as default shell (optional)
 user_shell: /usr/bin/zsh
 ```
@@ -80,6 +84,7 @@ user_shell: /usr/bin/zsh
 | `run_as_user` | No | Shell commands run as ubuntu user |
 | `env` | No | Environment variables to set |
 | `suggested_env` | No | Host environment variable names recommended for `passthrough_env` (e.g., API keys) |
+| `persist` | No | Home subdirectories (`~/...` or `/home/dev/...`) to persist on the host under `~/.glovebox/state/` (directories only; no files, `..`, or paths outside home) |
 | `user_shell` | No | Set as default shell |
 
 ### Package Installation

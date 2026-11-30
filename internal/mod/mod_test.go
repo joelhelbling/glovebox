@@ -1,6 +1,8 @@
 package mod
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -718,4 +720,141 @@ func TestAIModsSuggestedEnv(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestValidatePersistPath(t *testing.T) {
+	valid := []struct {
+		raw  string
+		want string
+	}{
+		{"~/.claude", ".claude"},
+		{"~/.claude/", ".claude"},
+		{"/home/dev/.claude", ".claude"},
+		{"~/.local/share/opencode", ".local/share/opencode"},
+		{"~/.config/opencode", ".config/opencode"},
+		{"~/.config/fish/conf.d", ".config/fish/conf.d"},
+	}
+
+	for _, tc := range valid {
+		got, err := ValidatePersistPath(tc.raw)
+		if err != nil {
+			t.Errorf("ValidatePersistPath(%q) unexpected error: %v", tc.raw, err)
+			continue
+		}
+		if got != tc.want {
+			t.Errorf("ValidatePersistPath(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
+	}
+
+	invalid := []string{
+		"",
+		"   ",
+		"~",
+		"~/",
+		"/home/dev",
+		"/home/dev/",
+		"/etc/hosts",
+		"/tmp/state",
+		"/root/.claude",
+		"/home/other/.claude",
+		".claude",
+		"~/.claude/../.ssh",
+		"/home/dev/../etc/passwd",
+		"~/.claude.json",
+		"~/.claude/settings.json",
+		"~/.gemini/oauth_creds.json",
+		"~/.config/opencode/auth.json",
+		"~\\claude",
+	}
+
+	for _, raw := range invalid {
+		if got, err := ValidatePersistPath(raw); err == nil {
+			t.Errorf("ValidatePersistPath(%q) = %q, want error", raw, got)
+		}
+	}
+}
+
+func TestAIModsPersistAndLocalValidation(t *testing.T) {
+	t.Run("embedded AI mods declare expected persist directories and env", func(t *testing.T) {
+		tests := []struct {
+			modID       string
+			wantPersist []string
+			wantEnv     map[string]string
+		}{
+			{
+				modID:       "ai/claude-code",
+				wantPersist: []string{"~/.claude"},
+				wantEnv:     map[string]string{"CLAUDE_CONFIG_DIR": "/home/dev/.claude"},
+			},
+			{
+				modID:       "ai/claude-code-alpine",
+				wantPersist: []string{"~/.claude"},
+				wantEnv:     map[string]string{"CLAUDE_CONFIG_DIR": "/home/dev/.claude"},
+			},
+			{
+				modID:       "ai/gemini-cli",
+				wantPersist: []string{"~/.gemini"},
+			},
+			{
+				modID:       "ai/gemini-cli-alpine",
+				wantPersist: []string{"~/.gemini"},
+			},
+			{
+				modID:       "ai/opencode",
+				wantPersist: []string{"~/.local/share/opencode", "~/.config/opencode"},
+			},
+		}
+
+		for _, tt := range tests {
+			t.Run(tt.modID, func(t *testing.T) {
+				m, err := Load(tt.modID)
+				if err != nil {
+					t.Fatalf("Load(%q) error = %v", tt.modID, err)
+				}
+				if len(m.Persist) != len(tt.wantPersist) {
+					t.Fatalf("Load(%q).Persist = %v, want %v", tt.modID, m.Persist, tt.wantPersist)
+				}
+				for i, want := range tt.wantPersist {
+					if m.Persist[i] != want {
+						t.Errorf("Load(%q).Persist[%d] = %q, want %q", tt.modID, i, m.Persist[i], want)
+					}
+				}
+				for k, wantVal := range tt.wantEnv {
+					if m.Env[k] != wantVal {
+						t.Errorf("Load(%q).Env[%q] = %q, want %q", tt.modID, k, m.Env[k], wantVal)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("local custom mod loads valid persist and rejects invalid persist", func(t *testing.T) {
+		tmpHome := t.TempDir()
+		t.Setenv("HOME", tmpHome)
+
+		localDir := filepath.Join(tmpHome, ".glovebox", "mods", "custom")
+		if err := os.MkdirAll(localDir, 0755); err != nil {
+			t.Fatal(err)
+		}
+
+		validYAML := "name: good-agent\ndescription: Good\ncategory: custom\npersist:\n  - ~/.good-agent\n"
+		if err := os.WriteFile(filepath.Join(localDir, "good-agent.yaml"), []byte(validYAML), 0644); err != nil {
+			t.Fatal(err)
+		}
+		m, err := Load("custom/good-agent")
+		if err != nil {
+			t.Fatalf("Load(custom/good-agent) error: %v", err)
+		}
+		if len(m.Persist) != 1 || m.Persist[0] != "~/.good-agent" {
+			t.Errorf("Persist = %v, want [~/.good-agent]", m.Persist)
+		}
+
+		badYAML := "name: bad-agent\ndescription: Bad\ncategory: custom\npersist:\n  - ~/.bad.json\n"
+		if err := os.WriteFile(filepath.Join(localDir, "bad-agent.yaml"), []byte(badYAML), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Load("custom/bad-agent"); err == nil {
+			t.Fatal("expected error loading local mod with file-looking persist entry")
+		}
+	})
 }
