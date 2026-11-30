@@ -41,38 +41,45 @@ func TestFilterNoiseWithWorkspacePath(t *testing.T) {
 }
 
 func TestShellStartupNoiseFiltering(t *testing.T) {
+	// Verbatim docker diff outputs observed from real no-op first sessions across
+	// ubuntu, alpine, and fedora for bash, zsh, and fish.
 	cases := []struct {
 		name      string
 		workspace string
 		changes   []string
 	}{
 		{
-			name:      "bash ubuntu and alpine no-op session",
-			workspace: "/demo-proj",
+			name:      "bash ubuntu, alpine, and fedora verbatim no-op session",
+			workspace: "/gb-i23-proj-8iek5qtx",
 			changes: []string{
-				"A /demo-proj",
+				"A /gb-i23-proj-8iek5qtx",
 				"C /home",
 				"C /home/dev",
 				"A /home/dev/.bash_history",
 			},
 		},
 		{
-			name:      "zsh ubuntu no-op session",
-			workspace: "/demo-proj",
+			name:      "zsh ubuntu verbatim no-op session",
+			workspace: "/gb-i23-proj-8iek5qtx",
 			changes: []string{
-				"A /demo-proj",
+				"A /gb-i23-proj-8iek5qtx",
 				"C /home",
 				"C /home/dev",
 				"A /home/dev/.zcompdump",
-				"A /home/dev/.zcompdump-glovebox-5.9",
-				"A /home/dev/.zsh_history",
 			},
 		},
 		{
-			name:      "fish ubuntu 4.x no-op session",
-			workspace: "/demo-proj",
+			name:      "zsh alpine and fedora verbatim no-op session",
+			workspace: "/gb-i23-r2-proj-q2x3d12h",
 			changes: []string{
-				"A /demo-proj",
+				"A /gb-i23-r2-proj-q2x3d12h",
+			},
+		},
+		{
+			name:      "fish ubuntu verbatim no-op session",
+			workspace: "/gb-i23-proj-8iek5qtx",
+			changes: []string{
+				"A /gb-i23-proj-8iek5qtx",
 				"C /home",
 				"C /home/dev",
 				"A /home/dev/.cache",
@@ -85,9 +92,10 @@ func TestShellStartupNoiseFiltering(t *testing.T) {
 			},
 		},
 		{
-			name:      "fish alpine 3.x startup dirs and history (excluding config.fish)",
-			workspace: "/demo-proj",
+			name:      "fish alpine verbatim no-op session",
+			workspace: "/gb-i23-r2-proj-q2x3d12h",
 			changes: []string{
+				"A /gb-i23-r2-proj-q2x3d12h",
 				"C /tmp",
 				"A /tmp/fish.dev",
 				"A /tmp/fish.dev/fish_universal_variables.notifier",
@@ -95,15 +103,37 @@ func TestShellStartupNoiseFiltering(t *testing.T) {
 				"C /home/dev",
 				"C /home/dev/.config",
 				"C /home/dev/.config/fish",
-				"A /home/dev/.config/fish/functions",
 				"A /home/dev/.config/fish/completions",
 				"A /home/dev/.config/fish/conf.d",
 				"A /home/dev/.config/fish/fish_variables",
+				"A /home/dev/.config/fish/functions",
 				"C /home/dev/.local",
 				"A /home/dev/.local/share",
 				"A /home/dev/.local/share/fish",
 				"A /home/dev/.local/share/fish/fish_history",
-				"A /demo-proj",
+			},
+		},
+		{
+			name:      "fish fedora verbatim no-op session",
+			workspace: "/gb-i23-r2-proj-q2x3d12h",
+			changes: []string{
+				"C /home",
+				"C /home/dev",
+				"C /home/dev/.config",
+				"C /home/dev/.config/fish",
+				"A /home/dev/.config/fish/conf.d",
+				"A /home/dev/.config/fish/fish_variables",
+				"A /home/dev/.config/fish/functions",
+				"A /home/dev/.config/fish/completions",
+				"C /home/dev/.local",
+				"A /home/dev/.local/share",
+				"A /home/dev/.local/share/fish",
+				"A /home/dev/.local/share/fish/fish_history",
+				"A /home/dev/.local/share/fish/generated_completions",
+				"C /tmp",
+				"A /tmp/fish.dev",
+				"A /tmp/fish.dev/fish_universal_variables.notifier",
+				"A /gb-i23-r2-proj-q2x3d12h",
 			},
 		},
 	}
@@ -319,7 +349,7 @@ func TestRealChangesStillReportedAlongsideShellNoise(t *testing.T) {
 		}
 	})
 
-	t.Run("matching fish paths outside home directories are never filtered", func(t *testing.T) {
+	t.Run("matching fish and zsh paths outside home directories are never filtered", func(t *testing.T) {
 		changes := []string{
 			"A /demo-proj",
 			"A /srv/dotfiles",
@@ -328,6 +358,8 @@ func TestRealChangesStillReportedAlongsideShellNoise(t *testing.T) {
 			"A /srv/dotfiles/.config/fish/config.fish",
 			"A /srv/dotfiles/.config/fish/functions",
 			"A /opt/x/.local/share/fish",
+			"C /etc",
+			"A /etc/zsh/.zcompdump",
 		}
 		got := filterNoise(changes, "/demo-proj")
 		want := []string{
@@ -337,6 +369,8 @@ func TestRealChangesStillReportedAlongsideShellNoise(t *testing.T) {
 			"A /srv/dotfiles/.config/fish/config.fish",
 			"A /srv/dotfiles/.config/fish/functions",
 			"A /opt/x/.local/share/fish",
+			"C /etc",
+			"A /etc/zsh/.zcompdump",
 		}
 		if !reflect.DeepEqual(got, want) {
 			t.Errorf("filterNoise() = %v, want %v", got, want)
@@ -398,6 +432,31 @@ func TestRealChangesStillReportedAlongsideShellNoise(t *testing.T) {
 		want := []string{"deleted .bashrc"}
 		if !reflect.DeepEqual(summary, want) {
 			t.Errorf("summarizeChanges() = %v, want %v", summary, want)
+		}
+	})
+
+	t.Run("fish mods pre-create skeleton config.fish before tools/mise appends to it", func(t *testing.T) {
+		combos := [][]string{
+			{"os/ubuntu", "shells/fish-ubuntu", "tools/mise"},
+			{"os/alpine", "shells/fish-alpine", "tools/mise"},
+			{"os/fedora", "shells/fish-fedora", "tools/mise"},
+		}
+		for _, mods := range combos {
+			df, err := generator.GenerateBase(mods)
+			if err != nil {
+				t.Fatalf("GenerateBase(%v) error: %v", mods, err)
+			}
+			skelIdx := strings.Index(df, "[ ! -f /home/dev/.config/fish/config.fish ]")
+			miseIdx := strings.Index(df, "mise activate fish | source")
+			if skelIdx < 0 {
+				t.Errorf("%v: expected non-clobbering config.fish skeleton in Dockerfile", mods)
+			}
+			if miseIdx < 0 {
+				t.Errorf("%v: expected mise fish activation in Dockerfile", mods)
+			}
+			if skelIdx >= 0 && miseIdx >= 0 && skelIdx > miseIdx {
+				t.Errorf("%v: expected config.fish skeleton before mise activation (skel=%d, mise=%d)", mods, skelIdx, miseIdx)
+			}
 		}
 	})
 }
