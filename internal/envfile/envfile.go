@@ -224,10 +224,12 @@ func Parse(r io.Reader) ([]Entry, error) {
 
 		rawVal := strings.Trim(line[eqIdx+1:], " \t")
 
-		// Reject an unquoted value consisting solely of '=' characters (such as a bare
-		// base64 token ending in '==' pasted on its own line without a KEY= prefix).
-		if rawVal != "" && strings.Trim(rawVal, "=") == "" {
-			return nil, fmt.Errorf("line %d: invalid entry (expected KEY=VALUE)", lineNum)
+		// An unquoted value must not be empty or consist only of '=' characters
+		// (prevents bare single- or double-padded base64 tokens pasted without a KEY=
+		// prefix from being mistaken for variable names). Intentional empty or '='-only
+		// values must be quoted (KEY="" or KEY="=").
+		if strings.Trim(rawVal, "=") == "" {
+			return nil, fmt.Errorf("line %d: empty or '='-only unquoted value (use KEY=\"\" for an empty value)", lineNum)
 		}
 
 		val, quoteErr := parseValue(rawVal, lineNum)
@@ -250,14 +252,21 @@ func Parse(r io.Reader) ([]Entry, error) {
 }
 
 // parseValue strips one layer of matching surrounding single or double quotes while
-// rejecting unterminated opening quotes (e.g. multi-line PEM values or trailing text
-// after a closing quote). Content inside quotes is kept completely literal.
+// rejecting unterminated opening quotes (e.g. multi-line PEM values) and trailing text
+// after a closing quote (e.g. KEY="value" # note). Content inside quotes is kept literal.
 func parseValue(rawVal string, lineNum int) (string, error) {
 	if len(rawVal) > 0 && (rawVal[0] == '"' || rawVal[0] == '\'') {
-		if len(rawVal) < 2 || rawVal[len(rawVal)-1] != rawVal[0] {
+		quote := rawVal[0]
+		if len(rawVal) < 2 {
 			return "", fmt.Errorf("line %d: unterminated quote (multi-line values are not supported)", lineNum)
 		}
-		return rawVal[1 : len(rawVal)-1], nil
+		if rawVal[len(rawVal)-1] == quote {
+			return rawVal[1 : len(rawVal)-1], nil
+		}
+		if strings.IndexByte(rawVal[1:], quote) >= 0 {
+			return "", fmt.Errorf("line %d: unexpected text after closing quote", lineNum)
+		}
+		return "", fmt.Errorf("line %d: unterminated quote (multi-line values are not supported)", lineNum)
 	}
 	return rawVal, nil
 }
@@ -306,9 +315,13 @@ func ParseFlag(raw string) (Entry, error) {
 	if IsReservedName(key) {
 		return Entry{}, fmt.Errorf("invalid -e argument: %s is managed by glovebox and cannot be overridden", key)
 	}
+	val := raw[eqIdx+1:]
+	if strings.ContainsAny(val, "\r\n") {
+		return Entry{}, fmt.Errorf("invalid -e value for %s: newlines are not supported", key)
+	}
 	return Entry{
 		Key:   key,
-		Value: raw[eqIdx+1:],
+		Value: val,
 	}, nil
 }
 
@@ -318,7 +331,7 @@ func ParseFlag(raw string) (Entry, error) {
 //  3. Global env file (~/.glovebox/env)
 //  4. PassthroughNames from host environment (non-empty values only)
 //
-// An explicit empty assignment (KEY=) in an env file or -e flag overrides lower-precedence
+// An explicit empty assignment (KEY="" in an env file or -e KEY=) overrides lower-precedence
 // sources (including non-empty host passthrough values) with an empty string.
 func Resolve(opts ResolveOptions) (*Resolution, error) {
 	lookupEnv := opts.LookupEnv

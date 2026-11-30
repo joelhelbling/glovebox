@@ -28,9 +28,10 @@ func TestParse(t *testing.T) {
 			"WITH_EQUALS=base64==token=1",
 			"WITH_HASH=pass#word#123",
 			"TRAILING_HASH=value # not stripped",
-			"EMPTY=",
 			"EMPTY_QUOTED=\"\"",
+			"EMPTY_SINGLE=''",
 			"QUOTED_EQ=\"=\"",
+			"LEADING_EQ==value",
 			"CRLF_KEY=crlf_val\r",
 			"DUP=first",
 			"DUP=second",
@@ -57,9 +58,10 @@ func TestParse(t *testing.T) {
 			{"WITH_EQUALS", "base64==token=1"},
 			{"WITH_HASH", "pass#word#123"},
 			{"TRAILING_HASH", "value # not stripped"},
-			{"EMPTY", ""},
 			{"EMPTY_QUOTED", ""},
+			{"EMPTY_SINGLE", ""},
 			{"QUOTED_EQ", "="},
+			{"LEADING_EQ", "=value"},
 			{"CRLF_KEY", "crlf_val"},
 			{"DUP", "first"},
 			{"DUP", "second"},
@@ -104,9 +106,19 @@ func TestParse(t *testing.T) {
 				secrets: []string{"Bearer", "secret_tok_abc", "123"},
 			},
 			{
+				name:    "bare base64 token ending in single equals",
+				input:   "c2VjcmV0dG9rZW52YWx1ZTE=\n",
+				secrets: []string{"c2VjcmV0dG9rZW52YWx1ZTE"},
+			},
+			{
 				name:    "bare base64 token ending in double equals",
 				input:   "c2VjcmV0dG9rZW52YWx1ZQ==\n",
 				secrets: []string{"c2VjcmV0dG9rZW52YWx1ZQ"},
+			},
+			{
+				name:    "unquoted empty value rejected",
+				input:   "KEY=\n",
+				secrets: []string{},
 			},
 			{
 				name:    "2-line PEM-like quoted value",
@@ -119,7 +131,7 @@ func TestParse(t *testing.T) {
 				secrets: []string{"unterminated_secret_val"},
 			},
 			{
-				name:    "quoted value with trailing comment rejected",
+				name:    "quoted value with trailing comment rejected with clear error",
 				input:   "API_KEY=\"secret_val\" # trailing comment\n",
 				secrets: []string{"secret_val", "trailing comment"},
 			},
@@ -135,6 +147,9 @@ func TestParse(t *testing.T) {
 					if strings.Contains(err.Error(), s) {
 						t.Errorf("error leaked %q: %v", s, err)
 					}
+				}
+				if strings.Contains(tc.name, "trailing comment") && !strings.Contains(err.Error(), "unexpected text after closing quote") {
+					t.Errorf("expected 'unexpected text after closing quote', got: %v", err)
 				}
 			})
 		}
@@ -189,6 +204,11 @@ func TestParseFlag(t *testing.T) {
 	}
 	if _, err := ParseFlag("MISE_TRUSTED_CONFIG_PATHS=/foo"); err == nil {
 		t.Error("ParseFlag should reject reserved MISE_TRUSTED_CONFIG_PATHS")
+	}
+	if _, err := ParseFlag("KEY=line1\n" + secret); err == nil {
+		t.Error("ParseFlag should reject newline in value")
+	} else if strings.Contains(err.Error(), secret) {
+		t.Errorf("ParseFlag newline error leaked secret: %v", err)
 	}
 }
 
@@ -312,9 +332,9 @@ func TestResolvePrecedenceAndScoping(t *testing.T) {
 		t.Errorf("projectB GLOBAL_AND_PROJ = %q, want from-global", resB.Values["GLOBAL_AND_PROJ"])
 	}
 
-	// Verify explicit empty KEY= in env file overrides non-empty host passthrough with ""
+	// Verify explicit quoted empty KEY="" in env file overrides non-empty host passthrough with ""
 	emptyEnvPath := filepath.Join(t.TempDir(), "empty-override.env")
-	if err := os.WriteFile(emptyEnvPath, []byte("HOST_ONLY=\n"), 0600); err != nil {
+	if err := os.WriteFile(emptyEnvPath, []byte("HOST_ONLY=\"\"\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	resEmpty, err := Resolve(ResolveOptions{

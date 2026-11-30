@@ -168,15 +168,15 @@ func dockerRunArgs(ttyFlag string, cfg RunConfig) []string {
 		}
 	}
 
-	keys := make([]string, 0, len(cfg.Env))
-	for k := range cfg.Env {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	for _, key := range keys {
-		// Pass variable name only on argv; values are supplied via exec.Cmd.Env so they
-		// are never exposed in world-readable process listings (ps / /proc/<pid>/cmdline).
-		args = append(args, "-e", key)
+	if len(cfg.Env) > 0 {
+		// Pass all resolved environment variables via --env-file backed by a pipe
+		// (cmd.ExtraFiles[0] -> /dev/fd/3). This keeps secret values out of CLI argv
+		// (ps / /proc/<pid>/cmdline), off disk, and out of the host docker CLI's own
+		// environment (so container variables like DOCKER_HOST or LD_PRELOAD cannot
+		// affect the host client). Both `docker run` and `docker create` accept
+		// `--env-file` (verified against `docker run --help`, `docker create --help`,
+		// and live Docker 29.10.1 with /dev/fd/3).
+		args = append(args, "--env-file", envPipeFDPath)
 	}
 
 	args = append(args, cfg.ImageName)
@@ -198,6 +198,11 @@ func dockerRunArgs(ttyFlag string, cfg RunConfig) []string {
 // the ExecCommand this call is paired with) reuses the container. The start of that container is
 // guarded where it happens, in ExecCommand.
 func (d *DockerRuntime) CreateDetached(cfg RunConfig) error {
+	envPayload, err := formatEnvFile(cfg.Env)
+	if err != nil {
+		return err
+	}
+
 	// The container is created to be exec'd into later: it keeps the image's default init process
 	// and is never auto-removed.
 	cfg.Command = nil
@@ -206,10 +211,9 @@ func (d *DockerRuntime) CreateDetached(cfg RunConfig) error {
 	args[0] = "create"
 
 	cmd := exec.Command("docker", args...)
-	cmd.Env = mergeChildEnv(os.Environ(), cfg.Env)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
+	if err := runWithEnvPipe(cmd, envPayload); err != nil {
 		if msg := strings.TrimSpace(stderr.String()); msg != "" {
 			return fmt.Errorf("creating container %s: %w: %s", cfg.ContainerName, err, msg)
 		}
@@ -365,14 +369,18 @@ func (d *DockerRuntime) stopQuickly(name string) error {
 }
 
 func (d *DockerRuntime) RunInteractive(cfg RunConfig) error {
+	envPayload, err := formatEnvFile(cfg.Env)
+	if err != nil {
+		return err
+	}
+
 	args := d.buildRunArgs(cfg)
 	cmd := exec.Command("docker", args...)
-	cmd.Env = mergeChildEnv(os.Environ(), cfg.Env)
 	cmd.Stdin = d.io.Stdin
 	cmd.Stdout = d.io.Stdout
 	cmd.Stderr = d.io.Stderr
 
-	err := cmd.Run()
+	err = runWithEnvPipe(cmd, envPayload)
 	if len(cfg.Command) > 0 {
 		// A one-shot command: its exit status is the caller's to report.
 		return runCLIExitError(err, cfg.Command)

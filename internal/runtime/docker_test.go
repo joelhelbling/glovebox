@@ -308,7 +308,7 @@ func TestDockerRuntime_buildRunArgs(t *testing.T) {
 		}
 	})
 
-	t.Run("env vars pass name-only on argv (never values)", func(t *testing.T) {
+	t.Run("env vars pass via --env-file pipe (never in argv)", func(t *testing.T) {
 		args := rt.buildRunArgs(RunConfig{
 			ContainerName: "test",
 			ImageName:     "test:latest",
@@ -318,46 +318,27 @@ func TestDockerRuntime_buildRunArgs(t *testing.T) {
 		})
 
 		argsStr := strings.Join(args, " ")
-		if !strings.Contains(argsStr, "-e API_KEY") {
-			t.Errorf("expected name-only -e API_KEY in args, got: %s", argsStr)
-		}
-		if !strings.Contains(argsStr, "-e FOO") {
-			t.Errorf("expected name-only -e FOO in args, got: %s", argsStr)
+		if !strings.Contains(argsStr, "--env-file "+envPipeFDPath) {
+			t.Errorf("expected --env-file %s in args, got: %s", envPipeFDPath, argsStr)
 		}
 		if strings.Contains(argsStr, "super-secret-value-123") || strings.Contains(argsStr, "bar-secret-456") {
 			t.Errorf("argv leaked secret value: %s", argsStr)
 		}
+		if strings.Contains(argsStr, " -e ") {
+			t.Errorf("unexpected -e flag in args when using --env-file: %s", argsStr)
+		}
 	})
 
-	t.Run("mergeChildEnv replaces existing keys and preserves empty overrides", func(t *testing.T) {
-		base := []string{"PATH=/usr/bin", "SHARED=host-old", "KEEP=yes"}
-		merged := mergeChildEnv(base, map[string]string{
-			"SHARED":   "file-new",
-			"NEW_KEY":  "secret-val",
-			"EMPTY_OV": "",
+	t.Run("empty env omits --env-file", func(t *testing.T) {
+		args := rt.buildRunArgs(RunConfig{
+			ContainerName: "test",
+			ImageName:     "test:latest",
+			HostPath:      "/path",
+			WorkspacePath: "/workspace",
 		})
-		got := parseEnvList(merged)
-		if got["PATH"] != "/usr/bin" || got["KEEP"] != "yes" {
-			t.Errorf("unrelated host env vars lost: %v", got)
-		}
-		if got["SHARED"] != "file-new" {
-			t.Errorf("SHARED = %q, want file-new", got["SHARED"])
-		}
-		if got["NEW_KEY"] != "secret-val" {
-			t.Errorf("NEW_KEY = %q, want secret-val", got["NEW_KEY"])
-		}
-		if v, ok := got["EMPTY_OV"]; !ok || v != "" {
-			t.Errorf("EMPTY_OV = (%q, %v), want (\"\", true)", v, ok)
-		}
-		// Ensure SHARED only appears once in merged env
-		sharedCount := 0
-		for _, e := range merged {
-			if strings.HasPrefix(e, "SHARED=") {
-				sharedCount++
-			}
-		}
-		if sharedCount != 1 {
-			t.Errorf("expected SHARED once in merged env, got %d (%v)", sharedCount, merged)
+		argsStr := strings.Join(args, " ")
+		if strings.Contains(argsStr, "--env-file") {
+			t.Errorf("unexpected --env-file when Env is empty: %s", argsStr)
 		}
 	})
 
@@ -697,9 +678,102 @@ exit 0`)
 	})
 }
 
+func TestFormatEnvFile(t *testing.T) {
+	t.Run("empty map returns nil", func(t *testing.T) {
+		payload, err := formatEnvFile(nil)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if payload != nil {
+			t.Errorf("expected nil payload, got %q", payload)
+		}
+	})
+
+	t.Run("serializes sorted literal KEY=VALUE lines", func(t *testing.T) {
+		payload, err := formatEnvFile(map[string]string{
+			"K_SPACES": "hello world  ",
+			"K_QUOTES": `"quoted" and 'single'`,
+			"K_HASH":   "val # with hash",
+			"K_EQ":     "a=b==c",
+			"K_DOLLAR": "$HOME ${USER} $(id)",
+			"K_EMPTY":  "",
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		want := strings.Join([]string{
+			"K_DOLLAR=$HOME ${USER} $(id)",
+			"K_EMPTY=",
+			"K_EQ=a=b==c",
+			"K_HASH=val # with hash",
+			`K_QUOTES="quoted" and 'single'`,
+			"K_SPACES=hello world  ",
+		}, "\n") + "\n"
+		if string(payload) != want {
+			t.Errorf("payload mismatch:\ngot:\n%q\nwant:\n%q", string(payload), want)
+		}
+	})
+
+	t.Run("rejects newlines without echoing secret value", func(t *testing.T) {
+		secret := "line1-SECRET-VAL\nline2-SECRET-VAL"
+		_, err := formatEnvFile(map[string]string{"PEM_KEY": secret})
+		if err == nil {
+			t.Fatal("expected error for newline in value")
+		}
+		if !strings.Contains(err.Error(), "PEM_KEY") || !strings.Contains(err.Error(), "newline") {
+			t.Errorf("expected name-only newline error, got: %v", err)
+		}
+		if strings.Contains(err.Error(), "SECRET-VAL") {
+			t.Errorf("error leaked secret value: %v", err)
+		}
+
+		_, errCR := formatEnvFile(map[string]string{"CR_KEY": "a\rSECRET-CR"})
+		if errCR == nil {
+			t.Fatal("expected error for CR in value")
+		}
+		if strings.Contains(errCR.Error(), "SECRET-CR") {
+			t.Errorf("error leaked secret value: %v", errCR)
+		}
+	})
+
+	t.Run("rejects NUL byte without echoing secret value", func(t *testing.T) {
+		_, err := formatEnvFile(map[string]string{"NUL_KEY": "abc\x00SECRET-NUL"})
+		if err == nil {
+			t.Fatal("expected error for NUL byte in value")
+		}
+		if !strings.Contains(err.Error(), "NUL_KEY") {
+			t.Errorf("expected variable name in error, got: %v", err)
+		}
+		if strings.Contains(err.Error(), "SECRET-NUL") {
+			t.Errorf("error leaked secret value: %v", err)
+		}
+	})
+}
+
 func TestDockerRuntime_CreateDetached(t *testing.T) {
-	envFile := filepath.Join(t.TempDir(), "captured-env")
-	logPath := withFakeCLIScript(t, "docker", fmt.Sprintf(`printf '%%s' "$FOO" > %q; exit 0`, envFile))
+	// Ensure host environment does not already contain our sentinel variables.
+	t.Setenv("DOCKER_HOST", "")
+	t.Setenv("LD_PRELOAD", "")
+	t.Setenv("FOO", "")
+
+	tmp := t.TempDir()
+	capturedPayload := filepath.Join(tmp, "env-payload")
+	capturedHostEnv := filepath.Join(tmp, "client-env")
+	logPath := withFakeCLIScript(t, "docker", fmt.Sprintf(`
+env_file=""
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "--env-file" ]; then
+    env_file="$arg"
+    break
+  fi
+  prev="$arg"
+done
+if [ -n "$env_file" ]; then
+  cat "$env_file" > %q
+fi
+printf 'DOCKER_HOST=%%s\nLD_PRELOAD=%%s\nFOO=%%s\n' "${DOCKER_HOST-}" "${LD_PRELOAD-}" "${FOO-}" > %q
+exit 0`, capturedPayload, capturedHostEnv))
 
 	rt := NewDocker(Stdio{})
 	err := rt.CreateDetached(RunConfig{
@@ -708,9 +782,15 @@ func TestDockerRuntime_CreateDetached(t *testing.T) {
 		HostPath:      "/home/user/app",
 		WorkspacePath: "/app",
 		Hostname:      "glovebox",
-		Env:           map[string]string{"FOO": "super-secret-bar"},
-		Labels:        map[string]string{"glovebox.passthrough_env": "FOO"},
-		Command:       []string{"should", "not", "run"},
+		Env: map[string]string{
+			"FOO":         "super-secret-bar",
+			"DOCKER_HOST": "tcp://127.0.0.1:1",
+			"LD_PRELOAD":  "/nonexistent/evil.so",
+			"K_SPECIAL":   `hello "world" # not a comment $HOME a=b==c`,
+			"K_EMPTY":     "",
+		},
+		Labels:  map[string]string{"glovebox.passthrough_env": "DOCKER_HOST,FOO,K_EMPTY,K_SPECIAL,LD_PRELOAD"},
+		Command: []string{"should", "not", "run"},
 	})
 	if err != nil {
 		t.Fatalf("CreateDetached: %v", err)
@@ -724,21 +804,147 @@ func TestDockerRuntime_CreateDetached(t *testing.T) {
 	if !strings.HasPrefix(call, "create -it ") {
 		t.Errorf("expected 'create -it ...' (a recorded TTY keeps the container alive when started detached), got: %s", call)
 	}
-	for _, want := range []string{"--name glovebox-app-12345678", "-v /home/user/app:/app", "-w /app", "--hostname glovebox", "-e FOO", "--label glovebox.passthrough_env=FOO", "glovebox:base"} {
+	for _, want := range []string{
+		"--name glovebox-app-12345678",
+		"-v /home/user/app:/app",
+		"-w /app",
+		"--hostname glovebox",
+		"--env-file " + envPipeFDPath,
+		"--label glovebox.passthrough_env=DOCKER_HOST,FOO,K_EMPTY,K_SPECIAL,LD_PRELOAD",
+		"glovebox:base",
+	} {
 		if !strings.Contains(call, want) {
 			t.Errorf("expected %q in %q", want, call)
 		}
 	}
-	if strings.Contains(call, "super-secret-bar") {
-		t.Errorf("CreateDetached argv must not contain secret value: %s", call)
-	}
-	gotEnv, readErr := os.ReadFile(envFile)
-	if readErr != nil || string(gotEnv) != "super-secret-bar" {
-		t.Errorf("expected docker child env FOO=super-secret-bar, got (%q, %v)", string(gotEnv), readErr)
+	for _, secret := range []string{"super-secret-bar", "tcp://127.0.0.1:1", "/nonexistent/evil.so"} {
+		if strings.Contains(call, secret) {
+			t.Errorf("CreateDetached argv must not contain secret value %q: %s", secret, call)
+		}
 	}
 	if strings.Contains(call, "should not run") {
 		t.Errorf("CreateDetached must not run a command; the container keeps the image's default process: %s", call)
 	}
+
+	// Host docker client process environment MUST remain unmodified.
+	gotClientEnv, err := os.ReadFile(capturedHostEnv)
+	if err != nil {
+		t.Fatalf("reading captured client env: %v", err)
+	}
+	wantClientEnv := "DOCKER_HOST=\nLD_PRELOAD=\nFOO=\n"
+	if string(gotClientEnv) != wantClientEnv {
+		t.Errorf("docker client process env was polluted:\ngot:\n%s\nwant:\n%s", string(gotClientEnv), wantClientEnv)
+	}
+
+	// Resolved env vars must arrive byte-exact through --env-file /dev/fd/3.
+	gotPayload, err := os.ReadFile(capturedPayload)
+	if err != nil {
+		t.Fatalf("reading captured --env-file payload: %v", err)
+	}
+	wantPayload := strings.Join([]string{
+		"DOCKER_HOST=tcp://127.0.0.1:1",
+		"FOO=super-secret-bar",
+		"K_EMPTY=",
+		`K_SPECIAL=hello "world" # not a comment $HOME a=b==c`,
+		"LD_PRELOAD=/nonexistent/evil.so",
+	}, "\n") + "\n"
+	if string(gotPayload) != wantPayload {
+		t.Errorf("--env-file payload mismatch:\ngot:\n%q\nwant:\n%q", string(gotPayload), wantPayload)
+	}
+}
+
+func TestDockerRuntime_RunInteractive_envFilePipe(t *testing.T) {
+	t.Run("passes values via --env-file pipe without polluting host client env", func(t *testing.T) {
+		t.Setenv("DOCKER_HOST", "")
+		t.Setenv("LD_PRELOAD", "")
+		t.Setenv("API_SECRET", "")
+
+		tmp := t.TempDir()
+		capturedPayload := filepath.Join(tmp, "env-payload")
+		capturedHostEnv := filepath.Join(tmp, "client-env")
+		logPath := withFakeCLIScript(t, "docker", fmt.Sprintf(`
+env_file=""
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "--env-file" ]; then
+    env_file="$arg"
+    break
+  fi
+  prev="$arg"
+done
+if [ -n "$env_file" ]; then
+  cat "$env_file" > %q
+fi
+printf 'DOCKER_HOST=%%s\nLD_PRELOAD=%%s\nAPI_SECRET=%%s\n' "${DOCKER_HOST-}" "${LD_PRELOAD-}" "${API_SECRET-}" > %q
+exit 0`, capturedPayload, capturedHostEnv))
+
+		err := NewDocker(Stdio{}).RunInteractive(RunConfig{
+			ContainerName: "c",
+			ImageName:     "img:1",
+			HostPath:      "/p",
+			WorkspacePath: "/p",
+			Env: map[string]string{
+				"API_SECRET":  "docker-secret-999",
+				"DOCKER_HOST": "tcp://127.0.0.1:1",
+				"LD_PRELOAD":  "/nonexistent/evil.so",
+				"LARGE_VAL":   strings.Repeat("x", 128*1024), // exceeds typical 64KB OS pipe buffer
+			},
+		})
+		if err != nil {
+			t.Fatalf("RunInteractive: %v", err)
+		}
+
+		calls := fakeCLICalls(t, logPath)
+		if len(calls) != 1 {
+			t.Fatalf("expected 1 docker call, got %q", calls)
+		}
+		if !strings.Contains(calls[0], "--env-file "+envPipeFDPath) {
+			t.Errorf("expected --env-file %s in argv, got: %s", envPipeFDPath, calls[0])
+		}
+		if strings.Contains(calls[0], "docker-secret-999") || strings.Contains(calls[0], "/nonexistent/evil.so") {
+			t.Errorf("docker argv leaked secret value: %s", calls[0])
+		}
+
+		gotClientEnv, err := os.ReadFile(capturedHostEnv)
+		if err != nil {
+			t.Fatalf("reading captured client env: %v", err)
+		}
+		if string(gotClientEnv) != "DOCKER_HOST=\nLD_PRELOAD=\nAPI_SECRET=\n" {
+			t.Errorf("docker client env polluted: %q", string(gotClientEnv))
+		}
+
+		gotPayload, err := os.ReadFile(capturedPayload)
+		if err != nil {
+			t.Fatalf("reading captured payload: %v", err)
+		}
+		if !strings.Contains(string(gotPayload), "API_SECRET=docker-secret-999\n") ||
+			!strings.Contains(string(gotPayload), "DOCKER_HOST=tcp://127.0.0.1:1\n") ||
+			!strings.Contains(string(gotPayload), "LD_PRELOAD=/nonexistent/evil.so\n") ||
+			!strings.Contains(string(gotPayload), "LARGE_VAL="+strings.Repeat("x", 128*1024)+"\n") {
+			t.Errorf("payload missing expected entries (len=%d)", len(gotPayload))
+		}
+	})
+
+	t.Run("rejects newline values before invoking docker", func(t *testing.T) {
+		logPath := withFakeCLIScript(t, "docker", "exit 0")
+		err := NewDocker(Stdio{}).RunInteractive(RunConfig{
+			ContainerName: "c",
+			ImageName:     "img:1",
+			Env:           map[string]string{"BAD_KEY": "first\nSECRET-LINE2"},
+		})
+		if err == nil {
+			t.Fatal("expected error for newline value")
+		}
+		if !strings.Contains(err.Error(), "BAD_KEY") {
+			t.Errorf("expected variable name in error, got: %v", err)
+		}
+		if strings.Contains(err.Error(), "SECRET-LINE2") {
+			t.Errorf("error leaked secret value: %v", err)
+		}
+		if _, statErr := os.Stat(logPath); !os.IsNotExist(statErr) {
+			t.Errorf("docker should not have been invoked, got calls: %v", fakeCLICalls(t, logPath))
+		}
+	})
 }
 
 // TestDockerRuntime_CreateDetachedInterrupted documents the one window the interrupt guard does
