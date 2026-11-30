@@ -3,8 +3,10 @@ package cmd
 import (
 	"errors"
 	"path/filepath"
+	"strings"
 	"testing"
 
+	"github.com/joelhelbling/glovebox/internal/docker"
 	"github.com/joelhelbling/glovebox/internal/profile"
 	"github.com/joelhelbling/glovebox/internal/runtime"
 	"github.com/joelhelbling/glovebox/internal/ui"
@@ -131,28 +133,133 @@ func TestRunStatusInvalidEnvRuntimeFailsFast(t *testing.T) {
 	}
 }
 
-// stubRuntime is a minimal runtime.Runtime for testing status rendering.
+// stubRuntime is a configurable runtime.Runtime for testing cmd/ behavior.
 type stubRuntime struct {
-	name string
+	id               string
+	name             string
+	caps             runtime.Capabilities
+	imageDigests     map[string]string
+	imageDigestErr   error
+	afterBuildDigest map[string]string
+	buildErr         error
+	buildCalls       []string
+	containerStates  map[string]*runtime.ContainerState
+	inspectErr       error
+	diffs            map[string][]runtime.FileDiff
+	diffErr          error
+	diffCalls        []string
+	removed          []string
+	runCalls         []runtime.RunConfig
+	startCalls       []string
+	attachCalls      []string
 }
 
-func (s *stubRuntime) Name() string                                                 { return s.name }
-func (s *stubRuntime) ImageExists(string) bool                                      { return true }
-func (s *stubRuntime) GetImageDigest(string) (string, error)                        { return "sha256:abc", nil }
-func (s *stubRuntime) BuildImage(string, string, string) error                      { return nil }
-func (s *stubRuntime) RemoveImage(string) error                                     { return nil }
-func (s *stubRuntime) ListImages(string) ([]string, error)                          { return nil, nil }
-func (s *stubRuntime) ContainerExists(string) bool                                  { return false }
-func (s *stubRuntime) ContainerRunning(string) bool                                 { return false }
-func (s *stubRuntime) RunInteractive(runtime.RunConfig) error                       { return nil }
-func (s *stubRuntime) StartInteractive(string) error                                { return nil }
-func (s *stubRuntime) Attach(string, string, string) error                          { return nil }
-func (s *stubRuntime) RemoveContainer(string) error                                 { return nil }
-func (s *stubRuntime) ForceRemoveContainer(string) error                            { return nil }
-func (s *stubRuntime) ListContainers(string, bool) ([]runtime.ContainerInfo, error) { return nil, nil }
-func (s *stubRuntime) Diff(string) ([]runtime.FileDiff, error)                      { return nil, nil }
-func (s *stubRuntime) Commit(string, string) error                                  { return nil }
-func (s *stubRuntime) Capabilities() runtime.Capabilities                           { return runtime.Capabilities{} }
+func (s *stubRuntime) ID() string {
+	if s.id != "" {
+		return s.id
+	}
+	if s.name == "Apple Containers" {
+		return "apple"
+	}
+	return "docker"
+}
+func (s *stubRuntime) Name() string { return s.name }
+func (s *stubRuntime) ImageExists(name string) bool {
+	if s.imageDigests == nil {
+		return true
+	}
+	_, ok := s.imageDigests[name]
+	return ok
+}
+func (s *stubRuntime) GetImageDigest(name string) (string, error) {
+	if s.imageDigestErr != nil {
+		return "", s.imageDigestErr
+	}
+	if s.imageDigests == nil {
+		return "sha256:abc", nil
+	}
+	if d, ok := s.imageDigests[name]; ok {
+		return d, nil
+	}
+	return "", runtime.ErrImageNotFound
+}
+func (s *stubRuntime) BuildImage(_ string, _ string, imageName string) error {
+	s.buildCalls = append(s.buildCalls, imageName)
+	if s.buildErr != nil {
+		return s.buildErr
+	}
+	if s.afterBuildDigest != nil {
+		if d, ok := s.afterBuildDigest[imageName]; ok {
+			if s.imageDigests == nil {
+				s.imageDigests = make(map[string]string)
+			}
+			s.imageDigests[imageName] = d
+		}
+	}
+	return nil
+}
+func (s *stubRuntime) RemoveImage(string) error            { return nil }
+func (s *stubRuntime) ListImages(string) ([]string, error) { return nil, nil }
+func (s *stubRuntime) ContainerExists(name string) bool {
+	if s.containerStates == nil {
+		return false
+	}
+	st, ok := s.containerStates[name]
+	return ok && st != nil && st.Exists
+}
+func (s *stubRuntime) ContainerRunning(name string) bool {
+	if s.containerStates == nil {
+		return false
+	}
+	st, ok := s.containerStates[name]
+	return ok && st != nil && st.Exists && st.Running
+}
+func (s *stubRuntime) InspectContainer(name string) (*runtime.ContainerState, error) {
+	if s.inspectErr != nil {
+		return nil, s.inspectErr
+	}
+	if s.containerStates != nil {
+		if st, ok := s.containerStates[name]; ok && st != nil {
+			return st, nil
+		}
+	}
+	return &runtime.ContainerState{Exists: false}, nil
+}
+func (s *stubRuntime) RunInteractive(cfg runtime.RunConfig) error {
+	s.runCalls = append(s.runCalls, cfg)
+	return nil
+}
+func (s *stubRuntime) StartInteractive(name string) error {
+	s.startCalls = append(s.startCalls, name)
+	return nil
+}
+func (s *stubRuntime) Attach(name, _, _ string) error {
+	s.attachCalls = append(s.attachCalls, name)
+	return nil
+}
+func (s *stubRuntime) RemoveContainer(name string) error {
+	s.removed = append(s.removed, name)
+	if s.containerStates != nil {
+		delete(s.containerStates, name)
+	}
+	return nil
+}
+func (s *stubRuntime) ForceRemoveContainer(name string) error { return s.RemoveContainer(name) }
+func (s *stubRuntime) ListContainers(string, bool) ([]runtime.ContainerInfo, error) {
+	return nil, nil
+}
+func (s *stubRuntime) Diff(name string) ([]runtime.FileDiff, error) {
+	s.diffCalls = append(s.diffCalls, name)
+	if s.diffErr != nil {
+		return nil, s.diffErr
+	}
+	if s.diffs != nil {
+		return s.diffs[name], nil
+	}
+	return nil, nil
+}
+func (s *stubRuntime) Commit(string, string) error        { return nil }
+func (s *stubRuntime) Capabilities() runtime.Capabilities { return s.caps }
 
 func TestStatusContainerSectionRuntimeAndPassthroughEnv(t *testing.T) {
 	origRT := rt
@@ -205,5 +312,123 @@ func TestStatusContainerSectionRuntimeAndPassthroughEnv(t *testing.T) {
 	}
 	if !foundUnset {
 		t.Errorf("expected TEST_UNSET_VAR (not set on host) list item, got items: %+v", sec.Items)
+	}
+}
+
+func TestStatusCommittedChangesAndStaleContainer(t *testing.T) {
+	tmpHome := t.TempDir()
+	t.Setenv("HOME", tmpHome)
+	t.Setenv("KEEP_VAR", "new-secret-value")
+	t.Setenv("ADDED_VAR", "added-secret-value")
+	t.Setenv("REMOVED_VAR", "")
+
+	globalPath, err := profile.GlobalPath()
+	if err != nil {
+		t.Fatalf("GlobalPath() error: %v", err)
+	}
+	gp := profile.NewProfile()
+	gp.Mods = []string{"os/ubuntu"}
+	gp.PassthroughEnv = []string{"KEEP_VAR", "ADDED_VAR"}
+	gp.SetImageDigest("docker", "sha256:base-built")
+	if err := gp.SaveTo(globalPath); err != nil {
+		t.Fatalf("SaveTo(global) error: %v", err)
+	}
+	gp.IsGlobal = true
+
+	projectDir := filepath.Join(t.TempDir(), "my-app")
+	pp := profile.NewProfile()
+	pp.Mods = []string{"tools/homebrew-ubuntu"}
+	pp.SetImageDigest("docker", "sha256:proj-built")
+	pp.SetBaseDigest("docker", "sha256:base-old")
+	if err := pp.SaveTo(profile.ProjectPath(projectDir)); err != nil {
+		t.Fatalf("SaveTo(project) error: %v", err)
+	}
+
+	cName := docker.ContainerName(projectDir)
+	origRT := rt
+	rt = &stubRuntime{
+		id:   "docker",
+		name: "Docker",
+		caps: runtime.Capabilities{SupportsDiff: true, SupportsCommit: true},
+		imageDigests: map[string]string{
+			"glovebox:base": pp.Build.BaseDigests["docker"] + "-changed",
+			pp.ImageName():  "sha256:proj-committed",
+		},
+		containerStates: map[string]*runtime.ContainerState{
+			cName: {
+				Exists:      true,
+				Running:     true,
+				ImageDigest: "sha256:proj-old-container",
+				Env: map[string]string{
+					"KEEP_VAR":    "old-secret-value",
+					"REMOVED_VAR": "stale-val",
+				},
+				Labels: map[string]string{
+					runtime.PassthroughEnvLabel: "KEEP_VAR,REMOVED_VAR",
+				},
+			},
+		},
+	}
+	t.Cleanup(func() { rt = origRT })
+
+	// Project section should flag committed changes & base drift on Docker
+	projSec := buildProjectSection(pp, gp)
+	if projSec.Items[0].Status != ui.StatusWarning || !strings.Contains(projSec.Items[0].Note, "committed changes") {
+		t.Errorf("expected committed-changes warning on project image, got: %+v", projSec.Items[0])
+	}
+	var foundBaseDrift bool
+	for _, item := range projSec.Items {
+		if strings.Contains(item.Value, "Base image has changed") && item.Status == ui.StatusWarning {
+			foundBaseDrift = true
+		}
+	}
+	if !foundBaseDrift {
+		t.Errorf("expected base image drift warning in project section, got: %+v", projSec.Items)
+	}
+
+	// Container section (even when running) should flag stale image and bidirectional env drift without leaking values
+	contSec := buildContainerSection(projectDir, nil)
+	var foundStaleImg, foundEnvDrift bool
+	for _, item := range contSec.Items {
+		if item.Label == "Image" && item.Status == ui.StatusWarning && strings.Contains(item.Value, "Stale") {
+			foundStaleImg = true
+		}
+		if item.Label == "Env Drift" && item.Status == ui.StatusWarning {
+			foundEnvDrift = true
+			if !strings.Contains(item.Value, "added: ADDED_VAR") ||
+				!strings.Contains(item.Value, "removed: REMOVED_VAR") ||
+				!strings.Contains(item.Value, "changed: KEEP_VAR") {
+				t.Errorf("unexpected Env Drift summary: %q", item.Value)
+			}
+			if strings.Contains(item.Value, "secret") || strings.Contains(item.Value, "stale-val") {
+				t.Errorf("Env Drift leaked secret values: %q", item.Value)
+			}
+		}
+	}
+	if !foundStaleImg {
+		t.Errorf("expected stale image item in container section, got: %+v", contSec.Items)
+	}
+	if !foundEnvDrift {
+		t.Errorf("expected Env Drift item in container section, got: %+v", contSec.Items)
+	}
+
+	// Cross-runtime check: switching to Apple Containers (no recorded apple digest, SupportsCommit=false) -> no false warnings
+	rt = &stubRuntime{
+		id:   "apple",
+		name: "Apple Containers",
+		caps: runtime.Capabilities{SupportsDiff: false, SupportsCommit: false},
+		imageDigests: map[string]string{
+			"glovebox:base": "sha256:apple-base",
+			pp.ImageName():  "sha256:apple-proj",
+		},
+	}
+	appleProjSec := buildProjectSection(pp, gp)
+	if appleProjSec.Items[0].Status != ui.StatusOK || appleProjSec.Items[0].Note != "" {
+		t.Errorf("expected no false committed-changes warning on apple runtime, got: %+v", appleProjSec.Items[0])
+	}
+	for _, item := range appleProjSec.Items {
+		if strings.Contains(item.Value, "Base image has changed") {
+			t.Errorf("expected no false base drift warning on apple runtime, got: %+v", item)
+		}
 	}
 }

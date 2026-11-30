@@ -80,6 +80,25 @@ func TestContainerName(t *testing.T) {
 	})
 }
 
+func TestEphemeralContainerName(t *testing.T) {
+	dir := "/home/user/myproject"
+	persistent := ContainerName(dir)
+	ephemeral := EphemeralContainerName(dir, 4242)
+
+	if ephemeral == persistent {
+		t.Errorf("ephemeral name must not collide with persistent name: %q", ephemeral)
+	}
+	if !strings.HasPrefix(ephemeral, persistent+"-ephemeral-") {
+		t.Errorf("expected prefix %q, got %q", persistent+"-ephemeral-", ephemeral)
+	}
+	if !strings.HasSuffix(ephemeral, "-4242") {
+		t.Errorf("expected pid suffix -4242, got %q", ephemeral)
+	}
+	if !strings.HasPrefix(ephemeral, "glovebox-") {
+		t.Errorf("expected glovebox- prefix, got %q", ephemeral)
+	}
+}
+
 func TestImageName(t *testing.T) {
 	t.Run("deterministic output", func(t *testing.T) {
 		dir := "/some/project/path"

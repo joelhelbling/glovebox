@@ -5,11 +5,85 @@ import (
 	"testing"
 )
 
-func TestDockerRuntime_Name(t *testing.T) {
+func TestDockerRuntime_IDAndName(t *testing.T) {
 	rt := NewDocker(Stdio{})
+	if rt.ID() != "docker" {
+		t.Errorf("expected 'docker', got %q", rt.ID())
+	}
 	if rt.Name() != "Docker" {
 		t.Errorf("expected 'Docker', got %q", rt.Name())
 	}
+}
+
+func TestDockerRuntime_notFoundHelpers(t *testing.T) {
+	if !isDockerImageNotFound("Error response from daemon: No such image: glovebox:base") {
+		t.Error("expected No such image to be recognized")
+	}
+	if isDockerImageNotFound("Cannot connect to the Docker daemon") {
+		t.Error("daemon error should not be treated as image not found")
+	}
+	if !isDockerContainerNotFound("Error response from daemon: No such container: foo") {
+		t.Error("expected No such container to be recognized")
+	}
+	if !isDockerContainerNotFound("Error: No such object: foo") {
+		t.Error("expected No such object to be recognized")
+	}
+	if isDockerContainerNotFound("Cannot connect to the Docker daemon") {
+		t.Error("daemon error should not be treated as container not found")
+	}
+}
+
+func TestDockerRuntime_parseDockerContainerInspect(t *testing.T) {
+	t.Run("running container with env and labels", func(t *testing.T) {
+		raw := `[{
+			"Image": "sha256:11112222",
+			"State": {"Running": true},
+			"Config": {
+				"Env": ["KEY=val=ue", "EMPTY="],
+				"Labels": {"glovebox.passthrough_env": "KEY"}
+			}
+		}]`
+		st, err := parseDockerContainerInspect([]byte(raw))
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !st.Exists || !st.Running {
+			t.Errorf("expected Exists=true, Running=true, got %+v", st)
+		}
+		if st.ImageDigest != "sha256:11112222" {
+			t.Errorf("ImageDigest = %q, want sha256:11112222", st.ImageDigest)
+		}
+		if st.Env["KEY"] != "val=ue" || st.Env["EMPTY"] != "" {
+			t.Errorf("unexpected Env: %+v", st.Env)
+		}
+		if st.Labels[PassthroughEnvLabel] != "KEY" {
+			t.Errorf("unexpected Labels: %+v", st.Labels)
+		}
+	})
+
+	t.Run("stopped container with null env and labels", func(t *testing.T) {
+		raw := `[{"Image": "sha256:aaa", "State": {"Running": false}, "Config": {"Env": null, "Labels": null}}]`
+		st, err := parseDockerContainerInspect([]byte(raw))
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !st.Exists || st.Running {
+			t.Errorf("expected Exists=true, Running=false, got %+v", st)
+		}
+		if st.Env == nil || st.Labels == nil {
+			t.Error("expected non-nil Env and Labels maps")
+		}
+	})
+
+	t.Run("empty array returns Exists false", func(t *testing.T) {
+		st, err := parseDockerContainerInspect([]byte(`[]`))
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if st.Exists {
+			t.Errorf("expected Exists=false, got %+v", st)
+		}
+	})
 }
 
 func TestDockerRuntime_buildRunArgs(t *testing.T) {
@@ -73,6 +147,31 @@ func TestDockerRuntime_buildRunArgs(t *testing.T) {
 		argsStr := strings.Join(args, " ")
 		if strings.Contains(argsStr, "--hostname") {
 			t.Error("empty hostname should not produce --hostname flag")
+		}
+		if strings.Contains(argsStr, "--rm") {
+			t.Error("Remove=false should not produce --rm flag")
+		}
+	})
+
+	t.Run("remove flag and sorted labels", func(t *testing.T) {
+		args := rt.buildRunArgs(RunConfig{
+			ContainerName: "test-ephemeral",
+			ImageName:     "test:latest",
+			HostPath:      "/path",
+			WorkspacePath: "/workspace",
+			Remove:        true,
+			Labels:        map[string]string{"b": "2", "a": "1"},
+		})
+
+		argsStr := strings.Join(args, " ")
+		if !strings.Contains(argsStr, "--rm") {
+			t.Errorf("expected --rm in args, got: %s", argsStr)
+		}
+		if !strings.Contains(argsStr, "--label a=1") || !strings.Contains(argsStr, "--label b=2") {
+			t.Errorf("expected labels in args, got: %s", argsStr)
+		}
+		if strings.Index(argsStr, "a=1") > strings.Index(argsStr, "b=2") {
+			t.Errorf("expected sorted labels: a before b, got: %s", argsStr)
 		}
 	})
 }

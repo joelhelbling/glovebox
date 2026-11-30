@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -25,7 +26,8 @@ experimental code. It uses a mod-based system to compose your perfect
 development environment from modular, reusable pieces.
 
 Supports multiple container runtimes. Use --runtime to override auto-detection.`,
-	Version: Version,
+	Version:       Version,
+	SilenceErrors: true,
 }
 
 // effectiveRuntimeOverride returns the explicit --runtime flag value if set,
@@ -65,7 +67,9 @@ func init() {
 
 func Execute() {
 	if err := rootCmd.Execute(); err != nil {
-		fmt.Fprintln(os.Stderr, err)
+		if !errors.Is(err, ErrAborted) {
+			fmt.Fprintln(os.Stderr, err)
+		}
 		os.Exit(1)
 	}
 }
