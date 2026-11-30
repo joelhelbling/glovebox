@@ -25,7 +25,7 @@ Glovebox provides a `gb` shorthand alias for all commands. Both `glovebox <comma
 
 ### `glovebox init --base`
 
-Creates your base profile at `~/.glovebox/profile.yaml`. Launches an interactive wizard to select:
+Creates your base profile at `~/.glovebox/profile.yaml`. Without flags, launches an interactive wizard to select:
 
 - Base OS (Ubuntu, Fedora, or Alpine)
 - Shell (bash, zsh, fish)
@@ -35,9 +35,38 @@ Creates your base profile at `~/.glovebox/profile.yaml`. Launches an interactive
 
 Only mods compatible with your selected OS are shown.
 
+#### Non-Interactive & Preset Flags
+
+Skip the interactive wizard by combining any of these flags:
+
+- `--preset <minimal|standard|ai>` — Start from a curated set of mods:
+  - `minimal`: `shells/bash`, `editors/vim`
+  - `standard`: `shells/zsh`, `editors/neovim`, `tools/mise`
+  - `ai`: `shells/zsh`, `editors/neovim`, `tools/mise`, `ai/claude-code`
+- `--os <ubuntu|fedora|alpine>` — Choose the base OS (only valid with `--base`; defaults to `ubuntu` in non-interactive mode).
+- `--mods <mod1,mod2,...>` — Specify mods explicitly (comma-separated or repeatable). Can be combined with `--preset` to add extra mods; OS variants are resolved automatically and duplicates are removed.
+- `--yes` / `-y` — Accept defaults (`standard` preset on `--base` if neither `--preset` nor `--mods` is given), overwrite an existing profile without prompting, and skip the post-init menu.
+
+When any of `--preset`, `--mods`, or `--yes` is passed, `glovebox init` runs completely non-interactively (printing non-blocking hints for any `suggested_env` variables and showing next steps instead of the post-init menu).
+
+```bash
+glovebox init --base --preset minimal                  # Ubuntu + bash + vim
+glovebox init --base --preset standard                 # Ubuntu + zsh + neovim + mise
+glovebox init --base --preset ai --os alpine           # Alpine + zsh + neovim + mise + claude-code-alpine
+glovebox init --base --preset ai --mods tmux --yes     # Combine preset + extra mods, overwrite without prompt
+glovebox init --base --yes                             # Default Ubuntu + standard preset, non-interactive
+```
+
 ### `glovebox init`
 
 Creates a project-specific profile at `.glovebox/profile.yaml` in the current directory. Use this when a project needs tools beyond your base image.
+
+In interactive mode, mods already installed in your base profile are annotated with `(already in base)`. You can also create project profiles non-interactively with `--preset` and/or `--mods` (the OS is inherited from your base profile):
+
+```bash
+glovebox init --mods languages/python,tmux
+glovebox init --preset ai --mods languages/nodejs --yes
+```
 
 ## Building
 
@@ -62,6 +91,7 @@ Generates the Dockerfile without building the image. Useful for debugging or cus
 Starts a Glovebox session. If no directory is specified, uses the current directory.
 
 Behavior:
+- **No base profile yet**: Prompts to run `glovebox init --base` right away, then automatically builds `glovebox:base` if needed and starts your session
 - **First run**: Creates a new container from the appropriate image
 - **Subsequent runs**: Starts the existing container, preserving any changes
 - **On exit**: Shows a summary of filesystem changes (if any)

@@ -34,9 +34,28 @@ make install  # installs to /usr/local/bin with gb symlink
 
 ## First Run
 
-### 1. Create Your Base Environment
+### Quick Start (Presets or Direct `run`)
 
-Run the interactive setup to choose your OS, shell, editor, and tools:
+If you want to get started right away with a curated setup, use a preset:
+
+```bash
+glovebox init --base --preset standard            # Ubuntu + zsh + neovim + mise
+# Or try:
+glovebox init --base --preset minimal             # Ubuntu + bash + vim
+glovebox init --base --preset ai --os alpine      # Alpine + zsh + neovim + mise + claude-code
+```
+
+You can also customize non-interactively with `--mods` and `--yes` (`-y`) to overwrite an existing profile without prompting:
+
+```bash
+glovebox init --base --preset ai --mods tmux --yes
+```
+
+Or simply run `glovebox run` in any project directory — if no base profile exists yet, Glovebox offers to run `glovebox init --base` and build `glovebox:base` for you automatically.
+
+### 1. Create Your Base Environment (Interactive)
+
+To walk through all options interactively, run:
 
 ```bash
 glovebox init --base
@@ -67,6 +86,8 @@ Navigate to any project directory and start a sandboxed session:
 cd ~/projects/my-app
 glovebox run
 ```
+
+If you haven't created a base profile yet, `glovebox run` will prompt to run `glovebox init --base` and build the base image before starting the container.
 
 You're now inside a container with your project mounted at `/my-app`. Your shell, editor, and tools are all available.
 

@@ -310,3 +310,82 @@ func TestRunFreshAndRM(t *testing.T) {
 		}
 	})
 }
+
+func TestDetermineImageFirstRunHandoff(t *testing.T) {
+	t.Run("declining or EOF returns error without creating profile or building", func(t *testing.T) {
+		for _, input := range []string{"n\n", "no\n", ""} {
+			resetRunGlobals(t)
+			resetInitGlobals(t)
+			t.Setenv("HOME", t.TempDir())
+			projectDir := t.TempDir()
+
+			stub := &stubRuntime{
+				id:           "docker",
+				name:         "Docker",
+				imageDigests: map[string]string{}, // empty -> ErrImageNotFound
+			}
+			rt = stub
+			promptReader = strings.NewReader(input)
+
+			_, _, err := determineImage(projectDir)
+			if err == nil || !strings.Contains(err.Error(), "no glovebox profile found") {
+				t.Fatalf("input %q: expected 'no glovebox profile found' error, got %v", input, err)
+			}
+
+			gp, loadErr := profile.LoadGlobal()
+			if loadErr != nil {
+				t.Fatalf("input %q: LoadGlobal() error: %v", input, loadErr)
+			}
+			if gp != nil {
+				t.Errorf("input %q: expected no global profile to be created", input)
+			}
+			if len(stub.buildCalls) != 0 {
+				t.Errorf("input %q: expected no build calls, got %v", input, stub.buildCalls)
+			}
+		}
+	})
+
+	t.Run("accepting runs base init and builds base image", func(t *testing.T) {
+		for _, acceptLine := range []string{"y\n", "\n"} {
+			resetRunGlobals(t)
+			resetInitGlobals(t)
+			t.Setenv("HOME", t.TempDir())
+			projectDir := t.TempDir()
+
+			stub := &stubRuntime{
+				id:               "docker",
+				name:             "Docker",
+				imageDigests:     map[string]string{}, // empty -> ErrImageNotFound
+				afterBuildDigest: map[string]string{"glovebox:base": "sha256:base-built"},
+			}
+			rt = stub
+
+			// Answer handoff prompt, then select OS 1 (ubuntu), shell 1 (bash),
+			// skip remaining categories (editors, tools, languages, ai), then option 4 (Done)
+			promptReader = strings.NewReader(acceptLine + "1\n1\nnone\nnone\nnone\nnone\n4\n")
+
+			imgName, imgDigest, err := determineImage(projectDir)
+			if err != nil {
+				t.Fatalf("accept %q: determineImage() error: %v", acceptLine, err)
+			}
+			if imgName != "glovebox:base" {
+				t.Errorf("accept %q: imageName = %q, want glovebox:base", acceptLine, imgName)
+			}
+			if imgDigest != "sha256:base-built" {
+				t.Errorf("accept %q: imageDigest = %q, want sha256:base-built", acceptLine, imgDigest)
+			}
+
+			gp, loadErr := profile.LoadGlobal()
+			if loadErr != nil || gp == nil {
+				t.Fatalf("accept %q: expected global profile to be created, got (%v, %v)", acceptLine, gp, loadErr)
+			}
+			wantMods := []string{"os/ubuntu", "shells/bash"}
+			if !reflect.DeepEqual(gp.Mods, wantMods) {
+				t.Errorf("accept %q: gp.Mods = %v, want %v", acceptLine, gp.Mods, wantMods)
+			}
+			if len(stub.buildCalls) != 1 || stub.buildCalls[0] != "glovebox:base" {
+				t.Errorf("accept %q: buildCalls = %v, want [glovebox:base]", acceptLine, stub.buildCalls)
+			}
+		}
+	})
+}
