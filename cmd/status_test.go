@@ -135,23 +135,29 @@ func TestRunStatusInvalidEnvRuntimeFailsFast(t *testing.T) {
 
 // stubRuntime is a configurable runtime.Runtime for testing cmd/ behavior.
 type stubRuntime struct {
-	id               string
-	name             string
-	caps             runtime.Capabilities
-	imageDigests     map[string]string
-	imageDigestErr   error
-	afterBuildDigest map[string]string
-	buildErr         error
-	buildCalls       []string
-	containerStates  map[string]*runtime.ContainerState
-	inspectErr       error
-	diffs            map[string][]runtime.FileDiff
-	diffErr          error
-	diffCalls        []string
-	removed          []string
-	runCalls         []runtime.RunConfig
-	startCalls       []string
-	attachCalls      []string
+	id                string
+	name              string
+	caps              runtime.Capabilities
+	imageDigests      map[string]string
+	imageDigestErr    error
+	afterBuildDigest  map[string]string
+	buildErr          error
+	buildCalls        []string
+	images            []string
+	listImagesErr     error
+	containerStates   map[string]*runtime.ContainerState
+	inspectErr        error
+	containers        []runtime.ContainerInfo
+	listContainersErr error
+	diffs             map[string][]runtime.FileDiff
+	diffErr           error
+	diffCalls         []string
+	stopped           []string
+	stopErr           error
+	removed           []string
+	runCalls          []runtime.RunConfig
+	startCalls        []string
+	attachCalls       []string
 }
 
 func (s *stubRuntime) ID() string {
@@ -198,8 +204,13 @@ func (s *stubRuntime) BuildImage(_ string, _ string, imageName string) error {
 	}
 	return nil
 }
-func (s *stubRuntime) RemoveImage(string) error            { return nil }
-func (s *stubRuntime) ListImages(string) ([]string, error) { return nil, nil }
+func (s *stubRuntime) RemoveImage(string) error { return nil }
+func (s *stubRuntime) ListImages(string) ([]string, error) {
+	if s.listImagesErr != nil {
+		return nil, s.listImagesErr
+	}
+	return s.images, nil
+}
 func (s *stubRuntime) ContainerExists(name string) bool {
 	if s.containerStates == nil {
 		return false
@@ -237,6 +248,18 @@ func (s *stubRuntime) Attach(name, _, _ string) error {
 	s.attachCalls = append(s.attachCalls, name)
 	return nil
 }
+func (s *stubRuntime) StopContainer(name string) error {
+	s.stopped = append(s.stopped, name)
+	if s.stopErr != nil {
+		return s.stopErr
+	}
+	if s.containerStates != nil {
+		if st, ok := s.containerStates[name]; ok && st != nil {
+			st.Running = false
+		}
+	}
+	return nil
+}
 func (s *stubRuntime) RemoveContainer(name string) error {
 	s.removed = append(s.removed, name)
 	if s.containerStates != nil {
@@ -245,8 +268,21 @@ func (s *stubRuntime) RemoveContainer(name string) error {
 	return nil
 }
 func (s *stubRuntime) ForceRemoveContainer(name string) error { return s.RemoveContainer(name) }
-func (s *stubRuntime) ListContainers(string, bool) ([]runtime.ContainerInfo, error) {
-	return nil, nil
+func (s *stubRuntime) ListContainers(filterName string, all bool) ([]runtime.ContainerInfo, error) {
+	if s.listContainersErr != nil {
+		return nil, s.listContainersErr
+	}
+	var out []runtime.ContainerInfo
+	for _, c := range s.containers {
+		if !all && c.Status != "running" {
+			continue
+		}
+		if filterName != "" && !strings.Contains(c.Name, filterName) {
+			continue
+		}
+		out = append(out, c)
+	}
+	return out, nil
 }
 func (s *stubRuntime) Diff(name string) ([]runtime.FileDiff, error) {
 	s.diffCalls = append(s.diffCalls, name)

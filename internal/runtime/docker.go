@@ -190,6 +190,20 @@ func (d *DockerRuntime) Attach(name, workspacePath, shell string) error {
 	return d.normalizeExitError(cmd.Run())
 }
 
+func (d *DockerRuntime) StopContainer(name string) error {
+	cmd := exec.Command("docker", "container", "stop", name)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		msg := strings.TrimSpace(stderr.String())
+		if msg != "" {
+			return fmt.Errorf("stopping container %s: %w: %s", name, err, msg)
+		}
+		return fmt.Errorf("stopping container %s: %w", name, err)
+	}
+	return nil
+}
+
 func (d *DockerRuntime) RemoveContainer(name string) error {
 	return exec.Command("docker", "container", "rm", name).Run()
 }
@@ -206,7 +220,7 @@ func (d *DockerRuntime) ListContainers(filterName string, all bool) ([]Container
 	if filterName != "" {
 		args = append(args, "--filter", fmt.Sprintf("name=%s", filterName))
 	}
-	args = append(args, "--format", "{{.Names}}\t{{.Image}}")
+	args = append(args, "--format", "{{.Names}}\t{{.Image}}\t{{.State}}")
 
 	cmd := exec.Command("docker", args...)
 	output, err := cmd.Output()
@@ -214,17 +228,31 @@ func (d *DockerRuntime) ListContainers(filterName string, all bool) ([]Container
 		return nil, err
 	}
 
+	return parseContainerListOutput(string(output)), nil
+}
+
+func parseContainerListOutput(output string) []ContainerInfo {
 	var containers []ContainerInfo
-	for _, line := range strings.Split(strings.TrimSpace(string(output)), "\n") {
+	for _, line := range strings.Split(strings.TrimSpace(output), "\n") {
+		line = strings.TrimSpace(line)
 		if line == "" {
 			continue
 		}
-		parts := strings.SplitN(line, "\t", 2)
-		if len(parts) == 2 {
-			containers = append(containers, ContainerInfo{Name: parts[0], Image: parts[1]})
+		parts := strings.SplitN(line, "\t", 3)
+		if len(parts) < 2 {
+			continue
 		}
+		status := "stopped"
+		if len(parts) >= 3 && strings.EqualFold(strings.TrimSpace(parts[2]), "running") {
+			status = "running"
+		}
+		containers = append(containers, ContainerInfo{
+			Name:   parts[0],
+			Image:  parts[1],
+			Status: status,
+		})
 	}
-	return containers, nil
+	return containers
 }
 
 func (d *DockerRuntime) InspectContainer(name string) (*ContainerState, error) {

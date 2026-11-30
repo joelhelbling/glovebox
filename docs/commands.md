@@ -12,6 +12,8 @@ Glovebox provides a `gb` shorthand alias for all commands. Both `glovebox <comma
 | `glovebox build` | Build project image |
 | `glovebox run` | Start sandboxed session |
 | `glovebox status` | Show current state |
+| `glovebox list` | List all glovebox containers and images (aliases: `ls`, `ps`) |
+| `glovebox stop [dir]` | Stop running glovebox container(s) (`--all` to stop all) |
 | `glovebox add <mod>...` | Add one or more mods to profile |
 | `glovebox remove <mod>...` | Remove one or more mods from profile |
 | `glovebox commit` | Persist container changes to image |
@@ -161,7 +163,27 @@ Shows the current state of your Glovebox environment:
 - Container status (exists, running)
 - Mods in use
 
+### `glovebox list`
+
+Lists all Glovebox containers (running and stopped) and Glovebox images managed by the active container runtime. Aliases: `glovebox ls`, `glovebox ps`.
+
+```bash
+glovebox list
+glovebox ps
+glovebox --runtime docker ls
+```
+
 ## Container Management
+
+### `glovebox stop [directory]`
+
+Stops the running Glovebox container for the current directory (or the specified directory). Use `--all` (`-a`) to stop all running Glovebox containers across all projects.
+
+```bash
+glovebox stop                   # Stop container for current directory
+glovebox stop ~/code/my-app     # Stop container for a specific project
+glovebox stop --all             # Stop all running glovebox containers
+```
 
 ### `glovebox commit`
 

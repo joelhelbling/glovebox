@@ -28,6 +28,7 @@ development environment from modular, reusable pieces.
 Supports multiple container runtimes. Use --runtime to override auto-detection.`,
 	Version:       Version,
 	SilenceErrors: true,
+	SilenceUsage:  true,
 }
 
 // effectiveRuntimeOverride returns the explicit --runtime flag value if set,
