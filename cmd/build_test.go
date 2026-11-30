@@ -5,11 +5,13 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"testing/iotest"
 
 	"github.com/joelhelbling/glovebox/internal/digest"
 	"github.com/joelhelbling/glovebox/internal/generator"
 	"github.com/joelhelbling/glovebox/internal/profile"
 	"github.com/joelhelbling/glovebox/internal/runtime"
+	"github.com/spf13/cobra"
 )
 
 func setupBaseProfileForBuildTest(t *testing.T) (*profile.Profile, string) {
@@ -236,6 +238,196 @@ func TestBuildCommitOverwriteProtection(t *testing.T) {
 		}
 		if reloaded.GetImageDigest("docker") != "sha256:built-v1" {
 			t.Errorf("ImageDigest should not change after failed build")
+		}
+	})
+}
+
+func TestBuildModifiedDockerfilePrompt(t *testing.T) {
+	t.Run("abort, empty, unrecognised, and EOF print Aborted once and return ErrAborted", func(t *testing.T) {
+		cases := []struct {
+			name  string
+			input string
+		}{
+			{name: "abort short", input: "a\n"},
+			{name: "abort full", input: "abort\n"},
+			{name: "empty input", input: "\n"},
+			{name: "unrecognised input", input: "invalid\n"},
+			{name: "closed stdin EOF", input: ""},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				resetBuildGlobals(t)
+				gp, origDF := setupBaseProfileForBuildTest(t)
+
+				modifiedDF := origDF + "\n# manual edit\n"
+				if err := os.WriteFile(gp.DockerfilePath(), []byte(modifiedDF), 0644); err != nil {
+					t.Fatalf("WriteFile() error: %v", err)
+				}
+
+				stub := &stubRuntime{
+					id:           "docker",
+					name:         "Docker",
+					imageDigests: map[string]string{"glovebox:base": "sha256:built-v1"},
+				}
+				rt = stub
+				buildBase = true
+				promptReader = strings.NewReader(tc.input)
+
+				cmd := &cobra.Command{}
+				out, runErr := captureStdout(t, func() error {
+					return runBuild(cmd, nil)
+				})
+
+				if !errors.Is(runErr, ErrAborted) {
+					t.Fatalf("expected ErrAborted, got %v", runErr)
+				}
+				if !cmd.SilenceUsage {
+					t.Error("expected SilenceUsage to be set on ErrAborted")
+				}
+				if got := strings.Count(out, "Aborted."); got != 1 {
+					t.Errorf("expected 'Aborted.' once in output, got %d:\n%s", got, out)
+				}
+				if len(stub.buildCalls) != 0 {
+					t.Errorf("expected no BuildImage calls on abort, got %v", stub.buildCalls)
+				}
+
+				gotDF, err := os.ReadFile(gp.DockerfilePath())
+				if err != nil {
+					t.Fatalf("ReadFile() error: %v", err)
+				}
+				if string(gotDF) != modifiedDF {
+					t.Error("Dockerfile should not have been modified on abort")
+				}
+
+				reloaded, err := profile.LoadGlobal()
+				if err != nil {
+					t.Fatalf("LoadGlobal() error: %v", err)
+				}
+				if reloaded.Build.DockerfileDigest != digest.Calculate(origDF) {
+					t.Errorf("DockerfileDigest changed on abort: got %q, want %q", reloaded.Build.DockerfileDigest, digest.Calculate(origDF))
+				}
+				if reloaded.GetImageDigest("docker") != "sha256:built-v1" {
+					t.Errorf("ImageDigest changed on abort: got %q", reloaded.GetImageDigest("docker"))
+				}
+			})
+		}
+	})
+
+	t.Run("keep preserves modified Dockerfile and updates digest", func(t *testing.T) {
+		for _, input := range []string{"k\n", "keep\n", "k"} {
+			resetBuildGlobals(t)
+			gp, origDF := setupBaseProfileForBuildTest(t)
+
+			modifiedDF := origDF + "\n# manual edit\n"
+			if err := os.WriteFile(gp.DockerfilePath(), []byte(modifiedDF), 0644); err != nil {
+				t.Fatalf("WriteFile() error: %v", err)
+			}
+
+			stub := &stubRuntime{
+				id:               "docker",
+				name:             "Docker",
+				imageDigests:     map[string]string{"glovebox:base": "sha256:built-v1"},
+				afterBuildDigest: map[string]string{"glovebox:base": "sha256:kept-v2"},
+			}
+			rt = stub
+			buildBase = true
+			promptReader = strings.NewReader(input)
+
+			if err := runBuild(&cobra.Command{}, nil); err != nil {
+				t.Fatalf("input %q: unexpected error: %v", input, err)
+			}
+			if len(stub.buildCalls) != 1 {
+				t.Fatalf("input %q: expected 1 build call, got %d", input, len(stub.buildCalls))
+			}
+			gotDF, _ := os.ReadFile(gp.DockerfilePath())
+			if string(gotDF) != modifiedDF {
+				t.Errorf("input %q: Dockerfile should remain modified when keeping changes", input)
+			}
+			reloaded, err := profile.LoadGlobal()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if reloaded.Build.DockerfileDigest != digest.Calculate(modifiedDF) {
+				t.Errorf("input %q: DockerfileDigest = %q, want digest of modified Dockerfile", input, reloaded.Build.DockerfileDigest)
+			}
+		}
+	})
+
+	t.Run("regenerate overwrites modified Dockerfile and builds", func(t *testing.T) {
+		for _, input := range []string{"r\n", "regenerate\n", "r"} {
+			resetBuildGlobals(t)
+			gp, origDF := setupBaseProfileForBuildTest(t)
+
+			modifiedDF := origDF + "\n# manual edit\n"
+			if err := os.WriteFile(gp.DockerfilePath(), []byte(modifiedDF), 0644); err != nil {
+				t.Fatalf("WriteFile() error: %v", err)
+			}
+
+			stub := &stubRuntime{
+				id:               "docker",
+				name:             "Docker",
+				imageDigests:     map[string]string{"glovebox:base": "sha256:built-v1"},
+				afterBuildDigest: map[string]string{"glovebox:base": "sha256:regen-v2"},
+			}
+			rt = stub
+			buildBase = true
+			promptReader = strings.NewReader(input)
+
+			if err := runBuild(&cobra.Command{}, nil); err != nil {
+				t.Fatalf("input %q: unexpected error: %v", input, err)
+			}
+			if len(stub.buildCalls) != 1 {
+				t.Fatalf("input %q: expected 1 build call, got %d", input, len(stub.buildCalls))
+			}
+			gotDF, _ := os.ReadFile(gp.DockerfilePath())
+			if string(gotDF) != origDF {
+				t.Errorf("input %q: Dockerfile should be regenerated", input)
+			}
+			reloaded, err := profile.LoadGlobal()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if reloaded.Build.DockerfileDigest != digest.Calculate(origDF) {
+				t.Errorf("input %q: DockerfileDigest = %q, want digest of regenerated Dockerfile", input, reloaded.Build.DockerfileDigest)
+			}
+		}
+	})
+
+	t.Run("non-EOF read error is returned without printing Aborted", func(t *testing.T) {
+		resetBuildGlobals(t)
+		gp, origDF := setupBaseProfileForBuildTest(t)
+
+		modifiedDF := origDF + "\n# manual edit\n"
+		if err := os.WriteFile(gp.DockerfilePath(), []byte(modifiedDF), 0644); err != nil {
+			t.Fatalf("WriteFile() error: %v", err)
+		}
+
+		stub := &stubRuntime{
+			id:           "docker",
+			name:         "Docker",
+			imageDigests: map[string]string{"glovebox:base": "sha256:built-v1"},
+		}
+		rt = stub
+		buildBase = true
+		readErr := errors.New("stdin read failure")
+		promptReader = iotest.ErrReader(readErr)
+
+		out, runErr := captureStdout(t, func() error {
+			return runBuild(&cobra.Command{}, nil)
+		})
+
+		if !errors.Is(runErr, readErr) {
+			t.Fatalf("expected read error %v, got %v", readErr, runErr)
+		}
+		if errors.Is(runErr, ErrAborted) {
+			t.Fatalf("did not expect ErrAborted for non-EOF read error")
+		}
+		if strings.Contains(out, "Aborted.") {
+			t.Errorf("did not expect 'Aborted.' on non-EOF read error, got:\n%s", out)
+		}
+		if len(stub.buildCalls) != 0 {
+			t.Errorf("expected no build calls, got %v", stub.buildCalls)
 		}
 	})
 }

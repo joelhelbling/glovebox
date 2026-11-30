@@ -8,9 +8,12 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/joelhelbling/glovebox/internal/digest"
 	"github.com/joelhelbling/glovebox/internal/docker"
+	"github.com/joelhelbling/glovebox/internal/generator"
 	"github.com/joelhelbling/glovebox/internal/profile"
 	"github.com/joelhelbling/glovebox/internal/runtime"
+	"github.com/spf13/cobra"
 )
 
 func TestFilterNoiseWithWorkspacePath(t *testing.T) {
@@ -470,6 +473,202 @@ func TestDetermineImageFirstRunHandoff(t *testing.T) {
 		wantCalls := []string{"glovebox:base", projImg}
 		if !reflect.DeepEqual(stub.buildCalls, wantCalls) {
 			t.Errorf("buildCalls = %v, want %v", stub.buildCalls, wantCalls)
+		}
+	})
+}
+
+func TestRunAutoBuildAborted(t *testing.T) {
+	t.Run("base image auto-build aborted stops without creating container", func(t *testing.T) {
+		cases := []struct {
+			name  string
+			input string
+		}{
+			{name: "abort", input: "a\n"},
+			{name: "empty input", input: "\n"},
+			{name: "unrecognised input", input: "bogus\n"},
+			{name: "closed stdin EOF", input: ""},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				resetRunGlobals(t)
+				resetBuildGlobals(t)
+				gp, origDF := setupBaseProfileForBuildTest(t)
+
+				modifiedDF := origDF + "\n# manual edit\n"
+				if err := os.WriteFile(gp.DockerfilePath(), []byte(modifiedDF), 0644); err != nil {
+					t.Fatalf("WriteFile() error: %v", err)
+				}
+
+				projectDir := filepath.Join(t.TempDir(), "demo-proj")
+				if err := os.MkdirAll(projectDir, 0755); err != nil {
+					t.Fatalf("MkdirAll() error: %v", err)
+				}
+
+				stub := &stubRuntime{
+					id:           "docker",
+					name:         "Docker",
+					imageDigests: map[string]string{}, // glovebox:base missing -> auto-build
+				}
+				rt = stub
+				promptReader = strings.NewReader(tc.input)
+
+				cmd := &cobra.Command{}
+				out, runErr := captureStdout(t, func() error {
+					return runRun(cmd, []string{projectDir})
+				})
+
+				if !errors.Is(runErr, ErrAborted) {
+					t.Fatalf("expected ErrAborted, got %v", runErr)
+				}
+				if !cmd.SilenceUsage {
+					t.Error("expected SilenceUsage to be set on ErrAborted")
+				}
+				if got := strings.Count(out, "Aborted."); got != 1 {
+					t.Errorf("expected 'Aborted.' once in output, got %d:\n%s", got, out)
+				}
+				if len(stub.buildCalls) != 0 {
+					t.Errorf("expected no BuildImage calls on abort, got %v", stub.buildCalls)
+				}
+				if len(stub.runCalls) != 0 || len(stub.startCalls) != 0 || len(stub.attachCalls) != 0 {
+					t.Errorf("expected no container creation/start/attach on abort, got run=%d start=%d attach=%d",
+						len(stub.runCalls), len(stub.startCalls), len(stub.attachCalls))
+				}
+
+				gotDF, err := os.ReadFile(gp.DockerfilePath())
+				if err != nil {
+					t.Fatalf("ReadFile() error: %v", err)
+				}
+				if string(gotDF) != modifiedDF {
+					t.Error("base Dockerfile should not have been modified on abort")
+				}
+			})
+		}
+	})
+
+	t.Run("project image auto-build aborted stops without creating container", func(t *testing.T) {
+		cases := []struct {
+			name  string
+			input string
+		}{
+			{name: "abort", input: "a\n"},
+			{name: "empty input", input: "\n"},
+			{name: "closed stdin EOF", input: ""},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				resetRunGlobals(t)
+				resetBuildGlobals(t)
+				gp, _ := setupBaseProfileForBuildTest(t)
+
+				projectDir := filepath.Join(t.TempDir(), "proj-abort")
+				if err := os.MkdirAll(projectDir, 0755); err != nil {
+					t.Fatalf("MkdirAll() error: %v", err)
+				}
+
+				pp := profile.NewProfile()
+				pp.Mods = []string{"tools/tmux-ubuntu"}
+				origProjDF, err := generator.GenerateProject(pp.Mods, gp.Mods)
+				if err != nil {
+					t.Fatalf("GenerateProject() error: %v", err)
+				}
+				pp.UpdateBuildInfo(digest.Calculate(origProjDF))
+				if err := pp.SaveTo(profile.ProjectPath(projectDir)); err != nil {
+					t.Fatalf("SaveTo() error: %v", err)
+				}
+
+				modifiedProjDF := origProjDF + "\n# manual project edit\n"
+				if err := os.WriteFile(pp.DockerfilePath(), []byte(modifiedProjDF), 0644); err != nil {
+					t.Fatalf("WriteFile() error: %v", err)
+				}
+
+				stub := &stubRuntime{
+					id:           "docker",
+					name:         "Docker",
+					imageDigests: map[string]string{"glovebox:base": "sha256:built-v1"}, // project image missing -> auto-build
+				}
+				rt = stub
+				promptReader = strings.NewReader(tc.input)
+
+				cmd := &cobra.Command{}
+				out, runErr := captureStdout(t, func() error {
+					return runRun(cmd, []string{projectDir})
+				})
+
+				if !errors.Is(runErr, ErrAborted) {
+					t.Fatalf("expected ErrAborted, got %v", runErr)
+				}
+				if !cmd.SilenceUsage {
+					t.Error("expected SilenceUsage to be set on ErrAborted")
+				}
+				if got := strings.Count(out, "Aborted."); got != 1 {
+					t.Errorf("expected 'Aborted.' once in output, got %d:\n%s", got, out)
+				}
+				if len(stub.buildCalls) != 0 {
+					t.Errorf("expected no BuildImage calls on abort, got %v", stub.buildCalls)
+				}
+				if len(stub.runCalls) != 0 || len(stub.startCalls) != 0 || len(stub.attachCalls) != 0 {
+					t.Errorf("expected no container creation/start/attach on abort, got run=%d start=%d attach=%d",
+						len(stub.runCalls), len(stub.startCalls), len(stub.attachCalls))
+				}
+
+				gotDF, err := os.ReadFile(pp.DockerfilePath())
+				if err != nil {
+					t.Fatalf("ReadFile() error: %v", err)
+				}
+				if string(gotDF) != modifiedProjDF {
+					t.Error("project Dockerfile should not have been modified on abort")
+				}
+			})
+		}
+	})
+
+	t.Run("project auto-build stops when nested base auto-build is aborted", func(t *testing.T) {
+		resetRunGlobals(t)
+		resetBuildGlobals(t)
+		gp, origBaseDF := setupBaseProfileForBuildTest(t)
+
+		modifiedBaseDF := origBaseDF + "\n# manual base edit\n"
+		if err := os.WriteFile(gp.DockerfilePath(), []byte(modifiedBaseDF), 0644); err != nil {
+			t.Fatalf("WriteFile() error: %v", err)
+		}
+
+		projectDir := filepath.Join(t.TempDir(), "proj-nested-abort")
+		if err := os.MkdirAll(projectDir, 0755); err != nil {
+			t.Fatalf("MkdirAll() error: %v", err)
+		}
+		pp := profile.NewProfile()
+		pp.Mods = []string{"tools/tmux-ubuntu"}
+		if err := pp.SaveTo(profile.ProjectPath(projectDir)); err != nil {
+			t.Fatalf("SaveTo() error: %v", err)
+		}
+
+		stub := &stubRuntime{
+			id:           "docker",
+			name:         "Docker",
+			imageDigests: map[string]string{}, // both base and project images missing
+		}
+		rt = stub
+		promptReader = strings.NewReader("")
+
+		cmd := &cobra.Command{}
+		out, runErr := captureStdout(t, func() error {
+			return runRun(cmd, []string{projectDir})
+		})
+
+		if !errors.Is(runErr, ErrAborted) {
+			t.Fatalf("expected ErrAborted, got %v", runErr)
+		}
+		if got := strings.Count(out, "Aborted."); got != 1 {
+			t.Errorf("expected 'Aborted.' once in output, got %d:\n%s", got, out)
+		}
+		if len(stub.buildCalls) != 0 {
+			t.Errorf("expected no BuildImage calls on abort, got %v", stub.buildCalls)
+		}
+		if len(stub.runCalls) != 0 || len(stub.startCalls) != 0 || len(stub.attachCalls) != 0 {
+			t.Errorf("expected no container creation/start/attach on abort, got run=%d start=%d attach=%d",
+				len(stub.runCalls), len(stub.startCalls), len(stub.attachCalls))
 		}
 	})
 }
