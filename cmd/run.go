@@ -377,12 +377,15 @@ func getContainerDiff(name string) ([]string, error) {
 
 // noisePatterns contains substrings that indicate a noisy file
 var noisePatterns = []string{
-	// Shell history files
+	// Shell history and startup state files
 	".bash_history",
 	".zsh_history",
-	".local/share/fish/fish_history",
 	".zsh_sessions",
+	".zcompdump",
+	".zcompcache",
 	".history",
+	"/.local/share/fish/",
+	"/.config/fish/fish_variables",
 	// Cache directories
 	"/.cache/",
 	"/.cache",
@@ -406,10 +409,25 @@ var noisePatterns = []string{
 	"/.local/share/recently-used",
 }
 
+// noiseExactSuffixes matches exact directory or file paths written on shell startup
+// without swallowing user files created inside those directories.
+var noiseExactSuffixes = []string{
+	"/.local/share/fish",
+	"/.config/fish/functions",
+	"/.config/fish/completions",
+	"/.config/fish/conf.d",
+	"/.config/fish/config.fish",
+}
+
 // isNoiseFile returns true if a path is a noisy file (not considering parent dirs)
 func isNoiseFile(path string) bool {
 	for _, pattern := range noisePatterns {
 		if strings.Contains(path, pattern) {
+			return true
+		}
+	}
+	for _, suffix := range noiseExactSuffixes {
+		if strings.HasSuffix(path, suffix) {
 			return true
 		}
 	}
@@ -455,19 +473,50 @@ func filterNoise(changes []string, workspacePath string) []string {
 		}
 	}
 
-	// Second pass: mark parent directories of noisy files as noisy too
+	// Second pass: mark parent directories of noisy files as noisy too.
+	// - "C" (changed) ancestor dirs are marked noisy because Docker marks parent dirs
+	//   changed whenever a child is written.
+	// - "A" (added) ancestor dirs are marked noisy only when every recorded descendant
+	//   under them is noisy (e.g., ~/.local/share created solely for fish_history).
+	addedAncestors := make(map[string]bool)
 	for noisyPath := range noisyPaths {
-		// Mark all parent directories
 		parts := strings.Split(noisyPath, "/")
 		for i := 1; i < len(parts); i++ {
 			parentPath := strings.Join(parts[:i], "/")
 			if parentPath == "" {
 				continue
 			}
-			// If this parent is in allPaths and marked as Changed, it's just
-			// a parent dir being marked changed due to child changes
-			if changeType, exists := allPaths[parentPath]; exists && changeType == "C" {
+			changeType, exists := allPaths[parentPath]
+			if !exists || noisyPaths[parentPath] {
+				continue
+			}
+			if changeType == "C" {
 				noisyPaths[parentPath] = true
+			} else if changeType == "A" {
+				addedAncestors[parentPath] = true
+			}
+		}
+	}
+
+	if len(addedAncestors) > 0 {
+		ancestors := make([]string, 0, len(addedAncestors))
+		for p := range addedAncestors {
+			ancestors = append(ancestors, p)
+		}
+		sort.Slice(ancestors, func(i, j int) bool {
+			return len(ancestors[i]) > len(ancestors[j])
+		})
+		for _, parent := range ancestors {
+			prefix := parent + "/"
+			allDescendantsNoisy := true
+			for p := range allPaths {
+				if strings.HasPrefix(p, prefix) && !noisyPaths[p] {
+					allDescendantsNoisy = false
+					break
+				}
+			}
+			if allDescendantsNoisy {
+				noisyPaths[parent] = true
 			}
 		}
 	}
