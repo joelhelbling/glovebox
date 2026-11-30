@@ -3,6 +3,7 @@ package cmd
 import (
 	"bufio"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 
@@ -226,10 +227,17 @@ func removeImage(name string, green *color.Color) error {
 	return nil
 }
 
+// promptReader is the input source for interactive confirmation prompts (overridable in tests).
+var promptReader io.Reader = os.Stdin
+
 func confirmPrompt() bool {
-	reader := bufio.NewReader(os.Stdin)
+	return confirmPromptFrom(promptReader)
+}
+
+func confirmPromptFrom(r io.Reader) bool {
+	reader := bufio.NewReader(r)
 	response, err := reader.ReadString('\n')
-	if err != nil {
+	if err != nil && (err != io.EOF || len(response) == 0) {
 		return false
 	}
 	response = strings.TrimSpace(strings.ToLower(response))

@@ -18,11 +18,13 @@ const (
 
 // BuildInfo tracks when and how the Dockerfile was generated
 type BuildInfo struct {
-	LastBuiltAt      time.Time `yaml:"last_built_at,omitempty"`
-	DockerfileDigest string    `yaml:"dockerfile_digest,omitempty"`
-	ImageName        string    `yaml:"image_name,omitempty"`
-	BaseDigest       string    `yaml:"base_digest,omitempty"`  // For project profiles, tracks when base changed
-	ContentHash      string    `yaml:"content_hash,omitempty"` // Hash of mods list to detect manual edits
+	LastBuiltAt      time.Time         `yaml:"last_built_at,omitempty"`
+	DockerfileDigest string            `yaml:"dockerfile_digest,omitempty"`
+	ImageName        string            `yaml:"image_name,omitempty"`
+	ImageDigests     map[string]string `yaml:"image_digests,omitempty"` // Digest of last `glovebox build` image, keyed by runtime ID
+	BaseDigests      map[string]string `yaml:"base_digests,omitempty"`  // For project profiles, tracks when base changed per runtime ID
+	BaseDigest       string            `yaml:"base_digest,omitempty"`   // Legacy single-runtime field (cleared once BaseDigests is written)
+	ContentHash      string            `yaml:"content_hash,omitempty"`  // Hash of mods list to detect manual edits
 }
 
 // Profile represents a glovebox configuration
@@ -171,6 +173,48 @@ func (p *Profile) HasMod(id string) bool {
 func (p *Profile) UpdateBuildInfo(digest string) {
 	p.Build.LastBuiltAt = time.Now().UTC()
 	p.Build.DockerfileDigest = digest
+}
+
+// GetImageDigest returns the recorded built image digest for the given runtime ID,
+// or empty string if no digest is recorded for that runtime.
+func (p *Profile) GetImageDigest(rtID string) string {
+	if p == nil || rtID == "" || p.Build.ImageDigests == nil {
+		return ""
+	}
+	return p.Build.ImageDigests[rtID]
+}
+
+// SetImageDigest records the built image digest for the given runtime ID.
+func (p *Profile) SetImageDigest(rtID, imageDigest string) {
+	if p == nil || rtID == "" || imageDigest == "" {
+		return
+	}
+	if p.Build.ImageDigests == nil {
+		p.Build.ImageDigests = make(map[string]string)
+	}
+	p.Build.ImageDigests[rtID] = imageDigest
+}
+
+// GetBaseDigest returns the recorded base image digest for the given runtime ID,
+// or empty string if no digest is recorded for that runtime.
+func (p *Profile) GetBaseDigest(rtID string) string {
+	if p == nil || rtID == "" || p.Build.BaseDigests == nil {
+		return ""
+	}
+	return p.Build.BaseDigests[rtID]
+}
+
+// SetBaseDigest records the base image digest for the given runtime ID and clears
+// the legacy single-runtime BaseDigest field.
+func (p *Profile) SetBaseDigest(rtID, baseDigest string) {
+	if p == nil || rtID == "" || baseDigest == "" {
+		return
+	}
+	if p.Build.BaseDigests == nil {
+		p.Build.BaseDigests = make(map[string]string)
+	}
+	p.Build.BaseDigests[rtID] = baseDigest
+	p.Build.BaseDigest = ""
 }
 
 // ComputeContentHash computes a hash of the user-editable content (mods list)

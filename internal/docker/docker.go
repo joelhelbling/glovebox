@@ -22,6 +22,13 @@ func ContainerName(dir string) string {
 	return fmt.Sprintf("glovebox-%s-%s", dirName, shortHash)
 }
 
+// EphemeralContainerName generates a distinct container name for ephemeral (--rm) runs
+// so they never collide with or touch the project's persistent container.
+// Format: glovebox-<dirname>-<shorthash>-ephemeral-<pid>
+func EphemeralContainerName(dir string, pid int) string {
+	return fmt.Sprintf("%s-ephemeral-%d", ContainerName(dir), pid)
+}
+
 // ImageName generates a deterministic image name for a given directory.
 // Format: glovebox:<dirname>-<shorthash>
 func ImageName(dir string) string {

@@ -1,6 +1,8 @@
 package runtime
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
 	"os/exec"
 	"sort"
@@ -20,6 +22,7 @@ func NewDocker(io Stdio) *DockerRuntime {
 	return &DockerRuntime{io: io}
 }
 
+func (d *DockerRuntime) ID() string   { return "docker" }
 func (d *DockerRuntime) Name() string { return "Docker" }
 
 func (d *DockerRuntime) ImageExists(name string) bool {
@@ -29,11 +32,37 @@ func (d *DockerRuntime) ImageExists(name string) bool {
 
 func (d *DockerRuntime) GetImageDigest(name string) (string, error) {
 	cmd := exec.Command("docker", "image", "inspect", "--format", "{{.Id}}", name)
-	output, err := cmd.Output()
-	if err != nil {
-		return "", err
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		msg := strings.TrimSpace(stderr.String())
+		if isDockerImageNotFound(msg) || isDockerImageNotFound(stdout.String()) {
+			return "", fmt.Errorf("%w: %s", ErrImageNotFound, name)
+		}
+		if msg != "" {
+			return "", fmt.Errorf("inspecting image %s: %w: %s", name, err, msg)
+		}
+		return "", fmt.Errorf("inspecting image %s: %w", name, err)
 	}
-	return strings.TrimSpace(string(output)), nil
+	digest := strings.TrimSpace(stdout.String())
+	if digest == "" {
+		return "", fmt.Errorf("%w: %s", ErrImageNotFound, name)
+	}
+	return digest, nil
+}
+
+func isDockerImageNotFound(output string) bool {
+	lower := strings.ToLower(output)
+	return strings.Contains(lower, "no such image") ||
+		strings.Contains(lower, "no such object") ||
+		strings.Contains(lower, "not found")
+}
+
+func isDockerContainerNotFound(output string) bool {
+	lower := strings.ToLower(output)
+	return strings.Contains(lower, "no such container") ||
+		strings.Contains(lower, "no such object")
 }
 
 func (d *DockerRuntime) BuildImage(dockerfilePath, contextDir, imageName string) error {
@@ -81,15 +110,29 @@ func (d *DockerRuntime) ContainerRunning(name string) bool {
 
 // buildRunArgs constructs the argument list for `docker run`.
 func (d *DockerRuntime) buildRunArgs(cfg RunConfig) []string {
-	args := []string{
-		"run", "-it",
+	args := []string{"run", "-it"}
+	if cfg.Remove {
+		args = append(args, "--rm")
+	}
+	args = append(args,
 		"--name", cfg.ContainerName,
 		"-v", fmt.Sprintf("%s:%s", cfg.HostPath, cfg.WorkspacePath),
 		"-w", cfg.WorkspacePath,
-	}
+	)
 
 	if cfg.Hostname != "" {
 		args = append(args, "--hostname", cfg.Hostname)
+	}
+
+	if len(cfg.Labels) > 0 {
+		labelKeys := make([]string, 0, len(cfg.Labels))
+		for k := range cfg.Labels {
+			labelKeys = append(labelKeys, k)
+		}
+		sort.Strings(labelKeys)
+		for _, key := range labelKeys {
+			args = append(args, "--label", fmt.Sprintf("%s=%s", key, cfg.Labels[key]))
+		}
 	}
 
 	keys := make([]string, 0, len(cfg.Env))
@@ -182,6 +225,55 @@ func (d *DockerRuntime) ListContainers(filterName string, all bool) ([]Container
 		}
 	}
 	return containers, nil
+}
+
+func (d *DockerRuntime) InspectContainer(name string) (*ContainerState, error) {
+	cmd := exec.Command("docker", "container", "inspect", name)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		msg := strings.TrimSpace(stderr.String())
+		if isDockerContainerNotFound(msg) || isDockerContainerNotFound(stdout.String()) {
+			return &ContainerState{Exists: false}, nil
+		}
+		if msg != "" {
+			return nil, fmt.Errorf("inspecting container %s: %w: %s", name, err, msg)
+		}
+		return nil, fmt.Errorf("inspecting container %s: %w", name, err)
+	}
+	return parseDockerContainerInspect(stdout.Bytes())
+}
+
+func parseDockerContainerInspect(output []byte) (*ContainerState, error) {
+	var containers []struct {
+		Image string `json:"Image"`
+		State struct {
+			Running bool `json:"Running"`
+		} `json:"State"`
+		Config struct {
+			Env    []string          `json:"Env"`
+			Labels map[string]string `json:"Labels"`
+		} `json:"Config"`
+	}
+	if err := json.Unmarshal(output, &containers); err != nil {
+		return nil, fmt.Errorf("failed to parse container inspect output: %w", err)
+	}
+	if len(containers) == 0 {
+		return &ContainerState{Exists: false}, nil
+	}
+	c := containers[0]
+	labels := c.Config.Labels
+	if labels == nil {
+		labels = make(map[string]string)
+	}
+	return &ContainerState{
+		Exists:      true,
+		Running:     c.State.Running,
+		ImageDigest: strings.TrimSpace(c.Image),
+		Env:         parseEnvList(c.Config.Env),
+		Labels:      labels,
+	}, nil
 }
 
 func (d *DockerRuntime) Diff(name string) ([]FileDiff, error) {

@@ -1,6 +1,7 @@
 package runtime
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"os/exec"
@@ -21,6 +22,7 @@ func NewApple(io Stdio) *AppleRuntime {
 	return &AppleRuntime{io: io}
 }
 
+func (a *AppleRuntime) ID() string   { return "apple" }
 func (a *AppleRuntime) Name() string { return "Apple Containers" }
 
 func (a *AppleRuntime) ImageExists(name string) bool {
@@ -30,22 +32,60 @@ func (a *AppleRuntime) ImageExists(name string) bool {
 
 func (a *AppleRuntime) GetImageDigest(name string) (string, error) {
 	cmd := exec.Command("container", "image", "inspect", name)
-	output, err := cmd.Output()
-	if err != nil {
-		return "", err
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		msg := strings.TrimSpace(stderr.String())
+		if isAppleNotFound(msg) || isAppleNotFound(stdout.String()) {
+			return "", fmt.Errorf("%w: %s", ErrImageNotFound, name)
+		}
+		if msg != "" {
+			return "", fmt.Errorf("inspecting image %s: %w: %s", name, err, msg)
+		}
+		return "", fmt.Errorf("inspecting image %s: %w", name, err)
 	}
+	return parseImageDigest(stdout.Bytes(), name)
+}
+
+func isAppleNotFound(output string) bool {
+	return strings.Contains(strings.ToLower(output), "not found")
+}
+
+// parseImageDigest extracts the image digest from `container image inspect` JSON output.
+// Supports container CLI 1.x (configuration.descriptor.digest), legacy pre-1.0 (index.digest),
+// and id fallback (normalized with "sha256:" prefix if absent).
+func parseImageDigest(output []byte, name string) (string, error) {
 	var images []struct {
+		Configuration struct {
+			Descriptor struct {
+				Digest string `json:"digest"`
+			} `json:"descriptor"`
+		} `json:"configuration"`
 		Index struct {
 			Digest string `json:"digest"`
 		} `json:"index"`
+		ID string `json:"id"`
 	}
 	if err := json.Unmarshal(output, &images); err != nil {
 		return "", fmt.Errorf("failed to parse image inspect output: %w", err)
 	}
 	if len(images) == 0 {
-		return "", fmt.Errorf("no image found for %q", name)
+		return "", fmt.Errorf("%w: %s", ErrImageNotFound, name)
 	}
-	return images[0].Index.Digest, nil
+	if d := strings.TrimSpace(images[0].Configuration.Descriptor.Digest); d != "" {
+		return d, nil
+	}
+	if d := strings.TrimSpace(images[0].Index.Digest); d != "" {
+		return d, nil
+	}
+	if id := strings.TrimSpace(images[0].ID); id != "" {
+		if !strings.Contains(id, ":") {
+			return "sha256:" + id, nil
+		}
+		return id, nil
+	}
+	return "", fmt.Errorf("no digest found in image inspect output for %q", name)
 }
 
 func (a *AppleRuntime) BuildImage(dockerfilePath, contextDir, imageName string) error {
@@ -128,8 +168,10 @@ func parseContainerRunning(output []byte) bool {
 	if err := json.Unmarshal(output, &containers); err != nil || len(containers) == 0 {
 		return false
 	}
+	return parseContainerStatus(containers[0].Status)
+}
 
-	raw := containers[0].Status
+func parseContainerStatus(raw json.RawMessage) bool {
 	if len(raw) == 0 {
 		return false
 	}
@@ -149,15 +191,82 @@ func parseContainerRunning(output []byte) bool {
 	return false
 }
 
+func (a *AppleRuntime) InspectContainer(name string) (*ContainerState, error) {
+	cmd := exec.Command("container", "inspect", name)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		msg := strings.TrimSpace(stderr.String())
+		if isAppleNotFound(msg) || isAppleNotFound(stdout.String()) {
+			return &ContainerState{Exists: false}, nil
+		}
+		if msg != "" {
+			return nil, fmt.Errorf("inspecting container %s: %w: %s", name, err, msg)
+		}
+		return nil, fmt.Errorf("inspecting container %s: %w", name, err)
+	}
+	return parseAppleContainerInspect(stdout.Bytes())
+}
+
+func parseAppleContainerInspect(output []byte) (*ContainerState, error) {
+	var containers []struct {
+		Status        json.RawMessage `json:"status"`
+		Configuration struct {
+			Image struct {
+				Descriptor struct {
+					Digest string `json:"digest"`
+				} `json:"descriptor"`
+			} `json:"image"`
+			InitProcess struct {
+				Environment []string `json:"environment"`
+			} `json:"initProcess"`
+			Labels map[string]string `json:"labels"`
+		} `json:"configuration"`
+	}
+	if err := json.Unmarshal(output, &containers); err != nil {
+		return nil, fmt.Errorf("failed to parse container inspect output: %w", err)
+	}
+	if len(containers) == 0 {
+		return &ContainerState{Exists: false}, nil
+	}
+	c := containers[0]
+	labels := c.Configuration.Labels
+	if labels == nil {
+		labels = make(map[string]string)
+	}
+	return &ContainerState{
+		Exists:      true,
+		Running:     parseContainerStatus(c.Status),
+		ImageDigest: strings.TrimSpace(c.Configuration.Image.Descriptor.Digest),
+		Env:         parseEnvList(c.Configuration.InitProcess.Environment),
+		Labels:      labels,
+	}, nil
+}
+
 // buildRunArgs constructs the argument list for `container run`.
 func (a *AppleRuntime) buildRunArgs(cfg RunConfig) []string {
-	args := []string{
-		"run", "-it",
+	args := []string{"run", "-it"}
+	if cfg.Remove {
+		args = append(args, "--rm")
+	}
+	args = append(args,
 		"--name", cfg.ContainerName,
 		"-v", fmt.Sprintf("%s:%s", cfg.HostPath, cfg.WorkspacePath),
 		"-w", cfg.WorkspacePath,
-	}
+	)
 	// Apple Containers has no --hostname flag; --name implicitly sets hostname.
+
+	if len(cfg.Labels) > 0 {
+		labelKeys := make([]string, 0, len(cfg.Labels))
+		for k := range cfg.Labels {
+			labelKeys = append(labelKeys, k)
+		}
+		sort.Strings(labelKeys)
+		for _, key := range labelKeys {
+			args = append(args, "--label", fmt.Sprintf("%s=%s", key, cfg.Labels[key]))
+		}
+	}
 
 	keys := make([]string, 0, len(cfg.Env))
 	for k := range cfg.Env {

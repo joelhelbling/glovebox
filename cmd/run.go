@@ -1,9 +1,11 @@
 package cmd
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"github.com/joelhelbling/glovebox/internal/docker"
@@ -11,6 +13,12 @@ import (
 	"github.com/joelhelbling/glovebox/internal/runtime"
 	"github.com/joelhelbling/glovebox/internal/ui"
 	"github.com/spf13/cobra"
+)
+
+var (
+	runFresh bool
+	runRM    bool
+	runYes   bool
 )
 
 var runCmd = &cobra.Command{
@@ -27,17 +35,30 @@ The command will:
 
 Each project gets its own persistent container. Any changes you make to the
 container (installing tools, configuring editors, etc.) are preserved in the
-container's writable layer. After exiting, you'll be prompted to commit
-changes to the image if any were detected.`,
+container's writable layer. After exiting, you'll be shown a summary of changes
+if any were detected.
+
+Use --fresh to recreate the project's persistent container from the current
+image (pass -y/--yes to skip confirmation prompts).
+Use --rm to launch an ephemeral container that is removed on exit without
+touching the project's persistent container.`,
 	Args: cobra.MaximumNArgs(1),
 	RunE: runRun,
 }
 
 func init() {
+	runCmd.Flags().BoolVar(&runFresh, "fresh", false, "Recreate the project's persistent container from the current image")
+	runCmd.Flags().BoolVar(&runRM, "rm", false, "Run an ephemeral container that is automatically removed on exit")
+	runCmd.Flags().BoolVarP(&runYes, "yes", "y", false, "Skip confirmation prompts (e.g., when using --fresh)")
+	runCmd.MarkFlagsMutuallyExclusive("fresh", "rm")
 	rootCmd.AddCommand(runCmd)
 }
 
 func runRun(cmd *cobra.Command, args []string) error {
+	if runFresh && runRM {
+		return fmt.Errorf("--fresh and --rm cannot be used together")
+	}
+
 	if err := ensureRuntime(); err != nil {
 		return err
 	}
@@ -63,49 +84,84 @@ func runRun(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("not a directory: %s", absPath)
 	}
 
-	// Determine which image to use
-	imageName, err := determineImage(absPath)
+	// Determine which image to use (and fetch its current digest in one inspect call)
+	imageName, imageDigest, err := determineImage(absPath)
 	if err != nil {
 		return err
 	}
 
-	// Generate container name for this project
-	containerName := docker.ContainerName(absPath)
 	dirName := filepath.Base(absPath)
-
-	// Check if container already exists
-	containerExists := rt.ContainerExists(containerName)
-	containerRunning := rt.ContainerRunning(containerName)
-
 	// Mount workspace at /<dirName> so the prompt shows the project name
 	workspacePath := "/" + dirName
 
+	// Determine OS from profile
+	osName := getEffectiveOS(absPath)
+
+	// Ephemeral mode (--rm): distinct container name, never touches persistent container
+	if runRM {
+		containerName := docker.EphemeralContainerName(absPath, os.Getpid())
+		passthroughVars := collectHostPassthroughVars(absPath)
+
+		banner := ui.NewBanner()
+		banner.Print(ui.BannerInfo{
+			Workspace:       collapsePath(absPath),
+			OS:              osName,
+			Runtime:         rt.Name(),
+			Image:           imageName,
+			Container:       containerName,
+			ContainerStatus: "ephemeral",
+			PassthroughEnv:  passthroughVars,
+		})
+
+		printProfileDriftWarnings(absPath)
+
+		return createAndStartContainerWithEnv(containerName, imageName, absPath, workspacePath, true)
+	}
+
+	// Persistent mode
+	containerName := docker.ContainerName(absPath)
+
+	// Inspect container once for Exists, Running, ImageDigest, Env, and Labels
+	state, err := rt.InspectContainer(containerName)
+	if err != nil {
+		return fmt.Errorf("inspecting container %s: %w", containerName, err)
+	}
+
+	// Handle --fresh: remove existing stopped container before recreating
+	if runFresh && state.Exists {
+		if state.Running {
+			return fmt.Errorf("container %s is currently running; exit the running session before using --fresh", containerName)
+		}
+
+		if !runYes {
+			if err := confirmFreshDiscard(containerName, workspacePath); err != nil {
+				if errors.Is(err, ErrAborted) && cmd != nil {
+					cmd.SilenceUsage = true
+				}
+				return err
+			}
+		}
+
+		if err := rt.RemoveContainer(containerName); err != nil {
+			return fmt.Errorf("removing container: %w", err)
+		}
+		state = &runtime.ContainerState{Exists: false}
+	}
+
 	// Determine container status for banner
 	var containerStatus string
-	if containerRunning {
+	if state.Running {
 		containerStatus = "running"
-	} else if containerExists {
+	} else if state.Exists {
 		containerStatus = "existing"
 	} else {
 		containerStatus = "new"
 	}
 
-	// Determine OS from profile
-	osName := getEffectiveOS(absPath)
-
 	// Get passthrough env vars for banner (only relevant for new containers)
 	var passthroughVars []string
-	if !containerExists {
-		passthroughEnv, err := profile.EffectivePassthroughEnv(absPath)
-		if err != nil {
-			colorYellow.Printf("Warning: could not load passthrough env: %v\n", err)
-		} else {
-			for _, env := range passthroughEnv {
-				if os.Getenv(env) != "" {
-					passthroughVars = append(passthroughVars, env)
-				}
-			}
-		}
+	if !state.Exists {
+		passthroughVars = collectHostPassthroughVars(absPath)
 	}
 
 	// Display the banner
@@ -120,26 +176,114 @@ func runRun(cmd *cobra.Command, args []string) error {
 		PassthroughEnv:  passthroughVars,
 	})
 
-	if containerRunning {
+	// Print non-blocking profile drift warnings
+	printProfileDriftWarnings(absPath)
+
+	// Print stale container warnings for existing containers (not freshly recreated)
+	if state.Exists && !runFresh {
+		cDrift := checkContainerDrift(absPath, state, imageDigest)
+		prompt := ui.NewPrompt()
+		if cDrift.ImageStale {
+			fmt.Print(prompt.RenderWarning(fmt.Sprintf(
+				`Container was created from an older version of %s. Run "glovebox run --fresh" or "glovebox reset" to recreate it.`,
+				imageName,
+			)))
+		}
+		if cDrift.HasEnvDrift() {
+			fmt.Print(prompt.RenderWarning(fmt.Sprintf(
+				`Container environment is out of date (%s). Run "glovebox run --fresh" or "glovebox reset" to recreate it.`,
+				cDrift.FormatEnvSummary(),
+			)))
+		}
+	}
+
+	if state.Running {
 		// Container is already running - attach to it
 		colorYellow.Printf("Attaching to running container...\n")
 		return attachToContainer(containerName, absPath, workspacePath)
 	}
 
-	if containerExists {
+	if state.Exists {
 		// Container exists but stopped - start it
 		if err := startContainer(containerName, absPath, workspacePath); err != nil {
 			return err
 		}
 	} else {
-		// Create new container (passthrough already computed above)
-		if err := createAndStartContainerWithEnv(containerName, imageName, absPath, workspacePath, passthroughVars); err != nil {
+		// Create new persistent container
+		if err := createAndStartContainerWithEnv(containerName, imageName, absPath, workspacePath, false); err != nil {
 			return err
 		}
 	}
 
-	// After container exits, check for changes and offer to commit
+	// After container exits, check for changes and show exit summary
 	return handlePostExit(containerName, imageName, workspacePath)
+}
+
+func collectHostPassthroughVars(absPath string) []string {
+	passthroughEnv, err := profile.EffectivePassthroughEnv(absPath)
+	if err != nil {
+		colorYellow.Printf("Warning: could not load passthrough env: %v\n", err)
+		return nil
+	}
+	var vars []string
+	for _, env := range passthroughEnv {
+		if os.Getenv(env) != "" {
+			vars = append(vars, env)
+		}
+	}
+	return vars
+}
+
+func printProfileDriftWarnings(absPath string) {
+	warnings := collectProfileDriftWarnings(absPath, rt)
+	if len(warnings) == 0 {
+		return
+	}
+	prompt := ui.NewPrompt()
+	for _, w := range warnings {
+		fmt.Print(prompt.RenderWarning(w))
+	}
+}
+
+func confirmFreshDiscard(containerName, workspacePath string) error {
+	if rt.Capabilities().SupportsDiff {
+		changes, err := getContainerDiff(containerName)
+		if err != nil {
+			colorYellow.Printf("Warning: could not check container for uncommitted changes: %v\n", err)
+			fmt.Print("Discard existing container and start fresh? [y/N]: ")
+			if !confirmPrompt() {
+				fmt.Println("Aborted.")
+				return ErrAborted
+			}
+			return nil
+		}
+
+		summary := summarizeChanges(changes, workspacePath)
+		if len(summary) == 0 {
+			return nil
+		}
+
+		colorYellow.Println("⚠ Container has uncommitted changes:")
+		for _, item := range summary {
+			fmt.Printf("  - %s\n", item)
+		}
+		fmt.Print("Discard uncommitted changes and start fresh? [y/N]: ")
+		if !confirmPrompt() {
+			fmt.Println("Aborted.")
+			return ErrAborted
+		}
+		return nil
+	}
+
+	// Runtime does not support filesystem diff (e.g., Apple Containers):
+	// prompt because Glovebox cannot prove the container has no uncommitted changes.
+	colorYellow.Printf("⚠ Cannot inspect uncommitted changes on %s.\n", rt.Name())
+	fmt.Print("Discard existing container and start fresh? [y/N]: ")
+	if !confirmPrompt() {
+		fmt.Println("Aborted.")
+		return ErrAborted
+	}
+	return nil
 }
 
 // attachToContainer attaches to a running container
@@ -152,20 +296,28 @@ func startContainer(name, hostPath, workspacePath string) error {
 	return rt.StartInteractive(name)
 }
 
-// createAndStartContainerWithEnv creates a new container with pre-computed env vars
-func createAndStartContainerWithEnv(name, imageName, hostPath, workspacePath string, _ []string) error {
+// createAndStartContainerWithEnv creates a new container with effective passthrough env vars
+// and stamps the glovebox.passthrough_env label.
+func createAndStartContainerWithEnv(name, imageName, hostPath, workspacePath string, remove bool) error {
 	passthroughEnv, err := profile.EffectivePassthroughEnv(hostPath)
 	if err != nil {
 		passthroughEnv = nil
 	}
 
 	env := make(map[string]string)
+	var injectedKeys []string
 	for _, envName := range passthroughEnv {
 		if val := os.Getenv(envName); val != "" {
 			env[envName] = val
+			injectedKeys = append(injectedKeys, envName)
 		}
 	}
+	sort.Strings(injectedKeys)
 	env["MISE_TRUSTED_CONFIG_PATHS"] = fmt.Sprintf("%s:%s/**", workspacePath, workspacePath)
+
+	labels := map[string]string{
+		runtime.PassthroughEnvLabel: strings.Join(injectedKeys, ","),
+	}
 
 	return rt.RunInteractive(runtime.RunConfig{
 		ContainerName: name,
@@ -173,7 +325,9 @@ func createAndStartContainerWithEnv(name, imageName, hostPath, workspacePath str
 		HostPath:      hostPath,
 		WorkspacePath: workspacePath,
 		Env:           env,
+		Labels:        labels,
 		Hostname:      "glovebox",
+		Remove:        remove,
 	})
 }
 
@@ -446,47 +600,62 @@ func deleteContainer(containerName string) error {
 	return rt.RemoveContainer(containerName)
 }
 
-// determineImage figures out which image to use for the given directory
-func determineImage(dir string) (string, error) {
+// determineImage figures out which image to use for the given directory and returns
+// its name and current digest. Auto-builds only when ErrImageNotFound is returned.
+func determineImage(dir string) (string, string, error) {
 	// Check for project profile
 	projectProfile, err := profile.LoadProject(dir)
 	if err != nil {
-		return "", fmt.Errorf("checking project profile: %w", err)
+		return "", "", fmt.Errorf("checking project profile: %w", err)
 	}
 
 	if projectProfile != nil {
 		// Project profile exists - use project image
 		imageName := projectProfile.ImageName()
 
-		if !rt.ImageExists(imageName) {
-			colorYellow.Printf("Project image %s not found. Building...\n\n", imageName)
-			if err := buildProjectImage(projectProfile); err != nil {
-				return "", fmt.Errorf("building project image: %w", err)
-			}
-			fmt.Println()
+		imgDigest, err := rt.GetImageDigest(imageName)
+		if err == nil {
+			return imageName, imgDigest, nil
+		}
+		if !errors.Is(err, runtime.ErrImageNotFound) {
+			return "", "", fmt.Errorf("checking project image %s: %w", imageName, err)
 		}
 
-		return imageName, nil
+		colorYellow.Printf("Project image %s not found. Building...\n\n", imageName)
+		if err := buildProjectImage(projectProfile); err != nil {
+			return "", "", fmt.Errorf("building project image: %w", err)
+		}
+		fmt.Println()
+
+		imgDigest, _ = rt.GetImageDigest(imageName)
+		return imageName, imgDigest, nil
 	}
 
 	// No project profile - use base image
-	if !rt.ImageExists("glovebox:base") {
-		// Check if global profile exists
-		globalProfile, err := profile.LoadGlobal()
-		if err != nil {
-			return "", fmt.Errorf("checking global profile: %w", err)
-		}
-
-		if globalProfile == nil {
-			return "", fmt.Errorf("no glovebox profile found.\nRun 'glovebox init --base' to create a global profile first")
-		}
-
-		colorYellow.Println("Base image glovebox:base not found. Building...")
-		if err := buildBaseImage(); err != nil {
-			return "", fmt.Errorf("building base image: %w", err)
-		}
-		fmt.Println()
+	imgDigest, err := rt.GetImageDigest("glovebox:base")
+	if err == nil {
+		return "glovebox:base", imgDigest, nil
+	}
+	if !errors.Is(err, runtime.ErrImageNotFound) {
+		return "", "", fmt.Errorf("checking base image glovebox:base: %w", err)
 	}
 
-	return "glovebox:base", nil
+	// Check if global profile exists
+	globalProfile, err := profile.LoadGlobal()
+	if err != nil {
+		return "", "", fmt.Errorf("checking global profile: %w", err)
+	}
+
+	if globalProfile == nil {
+		return "", "", fmt.Errorf("no glovebox profile found.\nRun 'glovebox init --base' to create a global profile first")
+	}
+
+	colorYellow.Println("Base image glovebox:base not found. Building...")
+	if err := buildBaseImage(); err != nil {
+		return "", "", fmt.Errorf("building base image: %w", err)
+	}
+	fmt.Println()
+
+	imgDigest, _ = rt.GetImageDigest("glovebox:base")
+	return "glovebox:base", imgDigest, nil
 }

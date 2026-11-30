@@ -384,6 +384,55 @@ func TestUpdateBuildInfo(t *testing.T) {
 	}
 }
 
+func TestPerRuntimeDigestsAndLegacyBaseMigration(t *testing.T) {
+	tmpDir := t.TempDir()
+	path := ProjectPath(tmpDir)
+
+	p := NewProfile()
+	p.Build.BaseDigest = "sha256:legacy-base"
+
+	// Missing runtime entries return empty string (cross-runtime safe)
+	if got := p.GetImageDigest("docker"); got != "" {
+		t.Errorf("GetImageDigest(docker) = %q, want empty", got)
+	}
+	if got := p.GetBaseDigest("docker"); got != "" {
+		t.Errorf("GetBaseDigest(docker) = %q, want empty", got)
+	}
+
+	p.SetImageDigest("docker", "sha256:docker-img")
+	p.SetImageDigest("apple", "sha256:apple-img")
+	p.SetBaseDigest("docker", "sha256:docker-base")
+
+	// SetBaseDigest must clear legacy BaseDigest
+	if p.Build.BaseDigest != "" {
+		t.Errorf("expected legacy BaseDigest to be cleared, got %q", p.Build.BaseDigest)
+	}
+
+	if err := p.SaveTo(path); err != nil {
+		t.Fatalf("SaveTo() error: %v", err)
+	}
+
+	loaded, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load() error: %v", err)
+	}
+	if loaded.GetImageDigest("docker") != "sha256:docker-img" {
+		t.Errorf("loaded docker image digest = %q", loaded.GetImageDigest("docker"))
+	}
+	if loaded.GetImageDigest("apple") != "sha256:apple-img" {
+		t.Errorf("loaded apple image digest = %q", loaded.GetImageDigest("apple"))
+	}
+	if loaded.GetBaseDigest("docker") != "sha256:docker-base" {
+		t.Errorf("loaded docker base digest = %q", loaded.GetBaseDigest("docker"))
+	}
+	if loaded.GetBaseDigest("apple") != "" {
+		t.Errorf("loaded apple base digest = %q, want empty", loaded.GetBaseDigest("apple"))
+	}
+	if loaded.Build.BaseDigest != "" {
+		t.Errorf("loaded legacy BaseDigest = %q, want empty", loaded.Build.BaseDigest)
+	}
+}
+
 func TestLoadGlobal(t *testing.T) {
 	// This test depends on whether global profile exists
 	// We just verify it doesn't panic

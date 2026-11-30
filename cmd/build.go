@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -11,6 +12,7 @@ import (
 	"github.com/joelhelbling/glovebox/internal/digest"
 	"github.com/joelhelbling/glovebox/internal/generator"
 	"github.com/joelhelbling/glovebox/internal/profile"
+	"github.com/joelhelbling/glovebox/internal/runtime"
 	"github.com/spf13/cobra"
 )
 
@@ -58,33 +60,39 @@ func runBuild(cmd *cobra.Command, args []string) error {
 	}
 
 	// Determine what to build
+	var buildErr error
 	if buildBase {
 		// Explicitly building base image
-		return buildBaseImage()
+		buildErr = buildBaseImage()
+	} else {
+		// Check for project profile first
+		projectProfile, err := profile.LoadProject(cwd)
+		if err != nil {
+			return fmt.Errorf("checking project profile: %w", err)
+		}
+
+		if projectProfile != nil {
+			// Project profile exists - build project image (which requires base)
+			buildErr = buildProjectImage(projectProfile)
+		} else {
+			// No project profile - check for global profile and build base
+			globalProfile, err := profile.LoadGlobal()
+			if err != nil {
+				return fmt.Errorf("checking global profile: %w", err)
+			}
+
+			if globalProfile != nil {
+				buildErr = buildBaseImage()
+			} else {
+				return fmt.Errorf("no profile found. Run 'glovebox init' or 'glovebox init --base' first")
+			}
+		}
 	}
 
-	// Check for project profile first
-	projectProfile, err := profile.LoadProject(cwd)
-	if err != nil {
-		return fmt.Errorf("checking project profile: %w", err)
+	if errors.Is(buildErr, ErrAborted) && cmd != nil {
+		cmd.SilenceUsage = true
 	}
-
-	if projectProfile != nil {
-		// Project profile exists - build project image (which requires base)
-		return buildProjectImage(projectProfile)
-	}
-
-	// No project profile - check for global profile and build base
-	globalProfile, err := profile.LoadGlobal()
-	if err != nil {
-		return fmt.Errorf("checking global profile: %w", err)
-	}
-
-	if globalProfile != nil {
-		return buildBaseImage()
-	}
-
-	return fmt.Errorf("no profile found. Run 'glovebox init' or 'glovebox init --base' first")
+	return buildErr
 }
 
 func buildBaseImage() error {
@@ -105,32 +113,38 @@ func buildBaseImage() error {
 		return fmt.Errorf("generating Dockerfile: %w", err)
 	}
 
-	return buildImage(globalProfile, dockerfilePath, imageName, newContent)
+	return buildImage(globalProfile, dockerfilePath, imageName, newContent, "")
 }
 
 func buildProjectImage(p *profile.Profile) error {
-	// When building (not just generating), ensure base image exists
-	if !buildGenerate && !rt.ImageExists("glovebox:base") {
-		fmt.Println("Base image not found. Building glovebox:base first...")
-		if err := buildBaseImage(); err != nil {
-			return fmt.Errorf("building base image: %w", err)
-		}
-		fmt.Println()
-	}
-
-	// Check if base image has changed since last project build
+	// Check base image and get its digest (auto-building base when building, not generating)
 	var baseDigest string
-	if rt != nil && rt.ImageExists("glovebox:base") {
+	if rt != nil {
 		var err error
 		baseDigest, err = rt.GetImageDigest("glovebox:base")
-		if err != nil {
+		if errors.Is(err, runtime.ErrImageNotFound) {
+			if !buildGenerate {
+				fmt.Println("Base image not found. Building glovebox:base first...")
+				if err := buildBaseImage(); err != nil {
+					return fmt.Errorf("building base image: %w", err)
+				}
+				fmt.Println()
+				baseDigest, err = rt.GetImageDigest("glovebox:base")
+				if err != nil {
+					return fmt.Errorf("getting base image digest: %w", err)
+				}
+			}
+		} else if err != nil && !buildGenerate {
 			return fmt.Errorf("getting base image digest: %w", err)
 		}
 
-		if p.Build.BaseDigest != "" && p.Build.BaseDigest != baseDigest {
-			colorYellow.Println("⚠ Base image has changed since last build")
-			fmt.Println("Project image will be rebuilt with new base.")
-			fmt.Println()
+		if baseDigest != "" {
+			recordedBase := p.GetBaseDigest(rt.ID())
+			if recordedBase != "" && recordedBase != baseDigest {
+				colorYellow.Println("⚠ Base image has changed since last build")
+				fmt.Println("Project image will be rebuilt with new base.")
+				fmt.Println()
+			}
 		}
 	} else if !buildGenerate {
 		return fmt.Errorf("base image glovebox:base not found. Run 'glovebox build --base' first")
@@ -155,16 +169,42 @@ func buildProjectImage(p *profile.Profile) error {
 		return fmt.Errorf("generating Dockerfile: %w", err)
 	}
 
-	// Store base digest for future comparison (if available)
-	if baseDigest != "" {
-		p.Build.BaseDigest = baseDigest
-	}
-
-	return buildImage(p, dockerfilePath, imageName, newContent)
+	return buildImage(p, dockerfilePath, imageName, newContent, baseDigest)
 }
 
-func buildImage(p *profile.Profile, dockerfilePath, imageName, newContent string) error {
+func buildImage(p *profile.Profile, dockerfilePath, imageName, newContent, baseDigest string) error {
+	// Check commit-overwrite protection before modifying the Dockerfile or profile.
+	if !buildGenerate && !buildForce && rt != nil {
+		recordedDigest := p.GetImageDigest(rt.ID())
+		if recordedDigest != "" {
+			currentDigest, err := rt.GetImageDigest(imageName)
+			if err != nil && !errors.Is(err, runtime.ErrImageNotFound) {
+				colorYellow.Printf("Warning: could not inspect current image digest: %v\n", err)
+			} else if err == nil && currentDigest != "" && currentDigest != recordedDigest {
+				if rt.Capabilities().SupportsCommit {
+					colorYellow.Printf("⚠ Image %s has been modified since the last 'glovebox build' (e.g., via 'glovebox commit').\n", imageName)
+					colorYellow.Println("  Rebuilding from the Dockerfile will overwrite those committed changes.")
+					fmt.Println("\nTo preserve your changes permanently across rebuilds:")
+					printCustomModGuidance()
+					fmt.Println()
+				} else {
+					colorYellow.Printf("⚠ Image %s has changed since the last 'glovebox build'.\n", imageName)
+					colorYellow.Println("  Rebuilding from the Dockerfile will replace the current image.")
+					fmt.Println()
+				}
+
+				fmt.Print("Proceed with rebuild? [y/N]: ")
+				if !confirmPrompt() {
+					fmt.Println("Aborted.")
+					return ErrAborted
+				}
+			}
+		}
+	}
+
 	newDigest := digest.Calculate(newContent)
+	effectiveDigest := newDigest
+	needWrite := true
 
 	// Check if Dockerfile exists and has been modified
 	existingContent, err := os.ReadFile(dockerfilePath)
@@ -175,23 +215,10 @@ func buildImage(p *profile.Profile, dockerfilePath, imageName, newContent string
 
 		// Case 1: Dockerfile matches what we'd generate - no changes needed
 		if existingDigest == newDigest {
-			// Still update build info if missing
-			if p.Build.DockerfileDigest == "" {
-				p.UpdateBuildInfo(newDigest)
-				p.Build.ImageName = imageName
-				if err := p.Save(); err != nil {
-					return fmt.Errorf("saving profile: %w", err)
-				}
-			}
+			needWrite = false
 			colorGreen.Printf("✓ Dockerfile is already up to date (%s)\n", dockerfilePath)
-			if !buildGenerate {
-				return runImageBuild(dockerfilePath, imageName)
-			}
-			return nil
-		}
-
-		// Case 2: Dockerfile was generated by us but profile changed
-		if p.Build.DockerfileDigest != "" && existingDigest == p.Build.DockerfileDigest {
+		} else if p.Build.DockerfileDigest != "" && existingDigest == p.Build.DockerfileDigest {
+			// Case 2: Dockerfile was generated by us but profile changed
 			fmt.Println("Profile has changed since last build.")
 			fmt.Println("Regenerating Dockerfile...")
 		} else if p.Build.DockerfileDigest != "" {
@@ -206,11 +233,7 @@ func buildImage(p *profile.Profile, dockerfilePath, imageName, newContent string
 
 			// Show instructions for preserving changes
 			fmt.Println("\nTo preserve your manual changes:")
-			fmt.Println("  1. Create a mod file in .glovebox/mods/custom/<name>.yaml")
-			fmt.Println("     (or ~/.glovebox/mods/custom/<name>.yaml for global use)")
-			fmt.Println("  2. Add your changes to the appropriate section (apt_packages, run_as_root, etc.)")
-			fmt.Println("  3. Run: glovebox add custom/<name>")
-			fmt.Println("  4. Run: glovebox build")
+			printCustomModGuidance()
 			fmt.Println()
 
 			// Prompt for action
@@ -224,52 +247,76 @@ func buildImage(p *profile.Profile, dockerfilePath, imageName, newContent string
 				fmt.Println("Aborted.")
 				return nil
 			case "keep":
-				// Update digest to current file, don't regenerate
-				p.UpdateBuildInfo(existingDigest)
-				p.Build.ImageName = imageName
-				if err := p.Save(); err != nil {
-					return fmt.Errorf("saving profile: %w", err)
-				}
+				needWrite = false
+				effectiveDigest = existingDigest
 				colorGreen.Println("✓ Keeping current Dockerfile and updating digest")
-				if !buildGenerate {
-					return runImageBuild(dockerfilePath, imageName)
-				}
-				return nil
 			case "regenerate":
 				// Fall through to regenerate
 			}
 		}
 	}
 
-	// Ensure directory exists
-	dockerfileDir := filepath.Dir(dockerfilePath)
-	if err := os.MkdirAll(dockerfileDir, 0755); err != nil {
-		return fmt.Errorf("creating directory: %w", err)
+	if needWrite {
+		// Ensure directory exists
+		dockerfileDir := filepath.Dir(dockerfilePath)
+		if err := os.MkdirAll(dockerfileDir, 0755); err != nil {
+			return fmt.Errorf("creating directory: %w", err)
+		}
+
+		// Write new Dockerfile
+		if err := os.WriteFile(dockerfilePath, []byte(newContent), 0644); err != nil {
+			return fmt.Errorf("writing Dockerfile: %w", err)
+		}
+
+		colorGreen.Printf("✓ Generated Dockerfile (%s)\n", dockerfilePath)
 	}
 
-	// Write new Dockerfile
-	if err := os.WriteFile(dockerfilePath, []byte(newContent), 0644); err != nil {
-		return fmt.Errorf("writing Dockerfile: %w", err)
+	if buildGenerate {
+		// Save Dockerfile metadata only; do not alter built image or base digests.
+		if needWrite || p.Build.DockerfileDigest != effectiveDigest || p.Build.ImageName != imageName {
+			p.UpdateBuildInfo(effectiveDigest)
+			p.Build.ImageName = imageName
+			if err := p.Save(); err != nil {
+				return fmt.Errorf("saving profile: %w", err)
+			}
+		}
+		return nil
 	}
 
-	// Update profile with new digest
-	p.UpdateBuildInfo(newDigest)
+	if err := runImageBuild(dockerfilePath, imageName); err != nil {
+		return err
+	}
+
+	// Record build metadata only after the image build succeeds.
+	builtDigest, err := rt.GetImageDigest(imageName)
+	if err != nil {
+		colorYellow.Printf("Warning: could not record image digest: %v\n", err)
+	}
+
+	p.UpdateBuildInfo(effectiveDigest)
 	p.Build.ImageName = imageName
+	if builtDigest != "" {
+		p.SetImageDigest(rt.ID(), builtDigest)
+	}
+	if baseDigest != "" {
+		p.SetBaseDigest(rt.ID(), baseDigest)
+	}
 	if err := p.Save(); err != nil {
 		return fmt.Errorf("saving profile: %w", err)
 	}
 
-	colorGreen.Printf("✓ Generated Dockerfile (%s)\n", dockerfilePath)
+	return nil
+}
 
-	if buildGenerate {
-		return nil
-	}
-
-	return runImageBuild(dockerfilePath, imageName)
+func printCustomModGuidance() {
+	fmt.Println("  1. Run: glovebox mod create <name>      (creates custom/<name>.yaml)")
+	fmt.Println("  2. Put your changes in run_as_root / run_as_user / env")
+	fmt.Println("  3. Run: glovebox add custom/<name>")
+	fmt.Println("  4. Run: glovebox build")
 }
 
 func promptBuildAction() (string, error) {
-	reader := bufio.NewReader(os.Stdin)
+	reader := bufio.NewReader(promptReader)
 	fmt.Print("Proceed? [r]egenerate / [k]eep changes / [a]bort: ")
 	input, err := reader.ReadString('\n')
 	if err != nil {

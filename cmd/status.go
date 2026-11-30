@@ -7,7 +7,6 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/joelhelbling/glovebox/internal/digest"
 	"github.com/joelhelbling/glovebox/internal/docker"
 	"github.com/joelhelbling/glovebox/internal/generator"
 	"github.com/joelhelbling/glovebox/internal/profile"
@@ -88,9 +87,20 @@ func buildBaseSection(globalProfile *profile.Profile) ui.StatusSection {
 	if rt == nil {
 		imageStatus = ui.StatusWarning
 		imageNote = "Not checked (runtime unavailable)"
-	} else if !rt.ImageExists("glovebox:base") {
-		imageStatus = ui.StatusWarning
-		imageNote = "Run 'glovebox build --base' to build."
+	} else {
+		currentDigest, err := rt.GetImageDigest("glovebox:base")
+		if errors.Is(err, runtime.ErrImageNotFound) {
+			imageStatus = ui.StatusWarning
+			imageNote = "Run 'glovebox build --base' to build."
+		} else if err != nil {
+			imageStatus = ui.StatusWarning
+			imageNote = firstLine(err.Error())
+		} else if rt.Capabilities().SupportsCommit {
+			if recorded := globalProfile.GetImageDigest(rt.ID()); recorded != "" && currentDigest != "" && currentDigest != recorded {
+				imageStatus = ui.StatusWarning
+				imageNote = "Image has committed changes not in Dockerfile (rebuilding will overwrite them)"
+			}
+		}
 	}
 	section.Items = append(section.Items,
 		ui.StatusItem{Label: "Image", Value: "glovebox:base", Status: imageStatus, Note: imageNote},
@@ -139,9 +149,20 @@ func buildProjectSection(projectProfile *profile.Profile, globalProfile *profile
 	if rt == nil {
 		imageStatus = ui.StatusWarning
 		imageNote = "Not checked (runtime unavailable)"
-	} else if !rt.ImageExists(imageName) {
-		imageStatus = ui.StatusWarning
-		imageNote = "Run 'glovebox build' to build."
+	} else {
+		currentDigest, err := rt.GetImageDigest(imageName)
+		if errors.Is(err, runtime.ErrImageNotFound) {
+			imageStatus = ui.StatusWarning
+			imageNote = "Run 'glovebox build' to build."
+		} else if err != nil {
+			imageStatus = ui.StatusWarning
+			imageNote = firstLine(err.Error())
+		} else if rt.Capabilities().SupportsCommit {
+			if recorded := projectProfile.GetImageDigest(rt.ID()); recorded != "" && currentDigest != "" && currentDigest != recorded {
+				imageStatus = ui.StatusWarning
+				imageNote = "Image has committed changes not in Dockerfile (rebuilding will overwrite them)"
+			}
+		}
 	}
 	section.Items = append(section.Items,
 		ui.StatusItem{Label: "Image", Value: imageName, Status: imageStatus, Note: imageNote},
@@ -171,6 +192,18 @@ func buildProjectSection(projectProfile *profile.Profile, globalProfile *profile
 	section.Items = append(section.Items, getDockerfileStatusItems(projectProfile, dockerfilePath, func(mods []string) (string, error) {
 		return generator.GenerateProject(mods, baseMods)
 	})...)
+
+	// Base image drift check for project profile
+	if checkBaseImageDrift(projectProfile, rt) {
+		section.Items = append(section.Items,
+			ui.StatusItem{
+				Value:  "Base image has changed since last build",
+				Status: ui.StatusWarning,
+				Indent: 1,
+				Note:   "Run 'glovebox build' to rebuild.",
+			},
+		)
+	}
 
 	return section
 }
@@ -210,30 +243,65 @@ func buildContainerSection(cwd string, rtErr error) ui.StatusSection {
 			ui.StatusItem{Label: "Runtime", Value: reason, Status: ui.StatusWarning},
 			ui.StatusItem{Label: "Status", Value: "Unknown", Status: ui.StatusWarning},
 		)
-	} else if rt.ContainerExists(containerName) {
-		if rt.ContainerRunning(containerName) {
+	} else {
+		state, inspectErr := rt.InspectContainer(containerName)
+		if inspectErr != nil {
 			section.Items = append(section.Items,
-				ui.StatusItem{Label: "Status", Value: "Running", Status: ui.StatusOK},
+				ui.StatusItem{Label: "Status", Value: "Unknown", Status: ui.StatusWarning, Note: firstLine(inspectErr.Error())},
 			)
-		} else {
-			section.Items = append(section.Items,
-				ui.StatusItem{Label: "Status", Value: "Stopped (will resume on next run)", Status: ui.StatusOK},
-			)
-			// Check for uncommitted changes (only if runtime supports diff)
-			caps := rt.Capabilities()
-			if caps.SupportsDiff {
-				changes, err := getContainerChanges(containerName)
-				if err == nil && len(changes) > 0 {
-					section.Items = append(section.Items,
-						ui.StatusItem{Label: "Changes", Value: fmt.Sprintf("%d uncommitted", len(changes)), Status: ui.StatusWarning},
-					)
+		} else if state != nil && state.Exists {
+			if state.Running {
+				section.Items = append(section.Items,
+					ui.StatusItem{Label: "Status", Value: "Running", Status: ui.StatusOK},
+				)
+			} else {
+				section.Items = append(section.Items,
+					ui.StatusItem{Label: "Status", Value: "Stopped (will resume on next run)", Status: ui.StatusOK},
+				)
+				// Check for uncommitted changes (only if runtime supports diff)
+				caps := rt.Capabilities()
+				if caps.SupportsDiff {
+					changes, err := getContainerChanges(containerName)
+					if err == nil && len(changes) > 0 {
+						section.Items = append(section.Items,
+							ui.StatusItem{Label: "Changes", Value: fmt.Sprintf("%d uncommitted", len(changes)), Status: ui.StatusWarning},
+						)
+					}
 				}
 			}
+
+			// Check container image & passthrough_env staleness (applies to both running and stopped)
+			imageName := "glovebox:base"
+			if pp, err := profile.LoadProject(cwd); err == nil && pp != nil {
+				imageName = pp.ImageName()
+			}
+			currentImageDigest, _ := rt.GetImageDigest(imageName)
+			cDrift := checkContainerDrift(cwd, state, currentImageDigest)
+			if cDrift.ImageStale {
+				section.Items = append(section.Items,
+					ui.StatusItem{
+						Label:  "Image",
+						Value:  fmt.Sprintf("Stale (created from an older %s)", imageName),
+						Status: ui.StatusWarning,
+						Note:   "Run 'glovebox run --fresh' or 'glovebox reset' to recreate.",
+					},
+				)
+			}
+			if cDrift.HasEnvDrift() {
+				section.Items = append(section.Items,
+					ui.StatusItem{
+						Label:  "Env Drift",
+						Value:  cDrift.FormatEnvSummary(),
+						Status: ui.StatusWarning,
+						Note:   "Run 'glovebox run --fresh' or 'glovebox reset' to recreate.",
+					},
+				)
+			}
+		} else {
+			section.Items = append(section.Items,
+				ui.StatusItem{Label: "Status", Value: "Will be created on first run", Status: ui.StatusInfo},
+			)
 		}
-	} else {
-		section.Items = append(section.Items,
-			ui.StatusItem{Label: "Status", Value: "Will be created on first run", Status: ui.StatusInfo},
-		)
 	}
 
 	// Passthrough environment variables
@@ -264,10 +332,16 @@ func getDockerfileStatusItems(p *profile.Profile, dockerfilePath string, generat
 		ui.StatusItem{Label: "Dockerfile", Value: collapsePath(dockerfilePath)},
 	)
 
-	// Check if Dockerfile exists
-	if _, err := os.Stat(dockerfilePath); os.IsNotExist(err) {
+	// Check if Dockerfile exists and is readable
+	if _, err := os.ReadFile(dockerfilePath); err != nil {
+		if os.IsNotExist(err) {
+			items = append(items,
+				ui.StatusItem{Value: "Not generated", Status: ui.StatusWarning, Indent: 1},
+			)
+			return items
+		}
 		items = append(items,
-			ui.StatusItem{Value: "Not generated", Status: ui.StatusWarning, Indent: 1},
+			ui.StatusItem{Value: fmt.Sprintf("Error reading (%v)", err), Status: ui.StatusWarning, Indent: 1},
 		)
 		return items
 	}
@@ -280,16 +354,13 @@ func getDockerfileStatusItems(p *profile.Profile, dockerfilePath string, generat
 		return items
 	}
 
-	// Compare digests
-	currentDigest, err := digest.CalculateFile(dockerfilePath)
-	if err != nil {
-		items = append(items,
-			ui.StatusItem{Value: fmt.Sprintf("Error reading (%v)", err), Status: ui.StatusWarning, Indent: 1},
-		)
-		return items
+	expectedContent, genErr := generateFunc(p.Mods)
+	if genErr != nil {
+		expectedContent = ""
 	}
+	profileChanged, fileModified := checkDockerfileDrift(p, expectedContent)
 
-	if currentDigest == p.Build.DockerfileDigest {
+	if !fileModified {
 		items = append(items,
 			ui.StatusItem{Value: "Up to date", Status: ui.StatusOK, Indent: 1},
 		)
@@ -302,14 +373,7 @@ func getDockerfileStatusItems(p *profile.Profile, dockerfilePath string, generat
 		)
 	}
 
-	// Check if profile would generate different content
-	expectedContent, err := generateFunc(p.Mods)
-	if err != nil {
-		return items
-	}
-	expectedDigest := digest.Calculate(expectedContent)
-
-	if expectedDigest != p.Build.DockerfileDigest {
+	if genErr == nil && profileChanged {
 		items = append(items,
 			ui.StatusItem{Value: "Profile has changed since last build", Status: ui.StatusWarning, Indent: 1},
 		)
