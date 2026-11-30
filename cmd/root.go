@@ -50,13 +50,16 @@ func ensureRuntime() error {
 		Stdin:  os.Stdin,
 		Stdout: os.Stdout,
 		Stderr: os.Stderr,
+		// An auto-built image's log is glovebox's commentary, not the command's output: when a
+		// command owns stdout it belongs on stderr instead.
+		Build: chatterWriter(),
 	})
 	if err != nil {
 		return err
 	}
 	if result.FellBack {
-		colorYellow.Println(result.FallbackMsg)
-		fmt.Println()
+		chatterf("%s\n", result.FallbackMsg)
+		chatterf("\n")
 	}
 	rt = result.Runtime
 	return nil

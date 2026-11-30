@@ -113,7 +113,7 @@ func (a *AppleRuntime) BuildImage(dockerfilePath, contextDir, imageName string) 
 	}
 
 	cmd := exec.Command("container", "build", "-t", imageName, "-f", dockerfilePath, contextDir)
-	cmd.Stdout = a.io.Stdout
+	cmd.Stdout = a.io.buildOutput()
 	cmd.Stderr = a.io.Stderr
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("container build failed: %w", err)
@@ -278,8 +278,20 @@ func parseAppleContainerInspect(output []byte) (*ContainerState, error) {
 }
 
 // buildRunArgs constructs the argument list for `container run`.
+//
+// A plain interactive run always asks for a pseudo-TTY, exactly as it did before one-shot
+// commands existed. Only runs carrying a command are terminal-aware: `container run` refuses -t
+// when its own stdin is not a terminal, and a pseudo-TTY rewrites line endings in piped output.
 func (a *AppleRuntime) buildRunArgs(cfg RunConfig) []string {
-	args := []string{"run", "-it"}
+	flags := "-it"
+	if len(cfg.Command) > 0 {
+		flags = ttyFlag(TTYRequested(a.io))
+	}
+	return appleRunArgs(flags, cfg)
+}
+
+func appleRunArgs(ttyFlag string, cfg RunConfig) []string {
+	args := []string{"run", ttyFlag}
 	if cfg.Remove {
 		args = append(args, "--rm")
 	}
@@ -311,7 +323,55 @@ func (a *AppleRuntime) buildRunArgs(cfg RunConfig) []string {
 	}
 
 	args = append(args, cfg.ImageName)
+	args = append(args, cfg.Command...)
 	return args
+}
+
+// CreateDetached is not supported: `container run` always creates and starts the container in
+// one step, and Apple Containers detaches with the init process's stdio closed, which makes a
+// shell-init container exit immediately.
+func (a *AppleRuntime) CreateDetached(cfg RunConfig) error {
+	return fmt.Errorf("%w: %s cannot create a container without running it", ErrNotSupported, "Apple Containers")
+}
+
+// buildExecArgs constructs the argument list for `container exec` running a one-shot command.
+// The argv is appended after the container id: `container exec` captures everything after the
+// container id verbatim (including options that belong to the command), so no `--` terminator is
+// needed - Apple's CLI passes a literal `--` through as an argument.
+func (a *AppleRuntime) buildExecArgs(name, workspacePath string, argv []string) []string {
+	return appleExecArgs(ttyFlag(TTYRequested(a.io)), name, workspacePath, argv)
+}
+
+func appleExecArgs(ttyFlag, name, workspacePath string, argv []string) []string {
+	args := []string{"exec", ttyFlag}
+	if workspacePath != "" {
+		args = append(args, "-w", workspacePath)
+	}
+	args = append(args, name)
+	return append(args, argv...)
+}
+
+// ExecCommand runs argv once inside a running container. Apple Containers cannot keep a stopped
+// container alive: `container start` without -a/-i detaches with the init process's stdin closed,
+// so the container's shell exits before anything can exec into it. Commands in a stopped
+// container are therefore reported as unsupported; a container created for the command (via
+// RunInteractive with RunConfig.Command) works instead.
+//
+// Unlike Docker, this never starts a container on the command's behalf, so there is no container
+// to clean up if Glovebox is interrupted: the `container exec` child shares Glovebox's process
+// group and receives the signal directly.
+func (a *AppleRuntime) ExecCommand(name, workspacePath string, argv []string) error {
+	if !a.ContainerRunning(name) {
+		return fmt.Errorf("%w: %s must have an attached session to stay running, so %q cannot be run in the stopped container %s", ErrContainerNotRunnable, "Apple Containers", strings.Join(argv, " "), name)
+	}
+
+	cmd := exec.Command("container", a.buildExecArgs(name, workspacePath, argv)...)
+	cmd.Stdin = a.io.Stdin
+	cmd.Stdout = a.io.Stdout
+	cmd.Stderr = a.io.Stderr
+	// `container exec` exits with the command's status, so every non-zero code - 125 included -
+	// is the command's own status here.
+	return execExitError(cmd.Run(), argv)
 }
 
 func (a *AppleRuntime) RunInteractive(cfg RunConfig) error {
@@ -320,7 +380,14 @@ func (a *AppleRuntime) RunInteractive(cfg RunConfig) error {
 	cmd.Stdin = a.io.Stdin
 	cmd.Stdout = a.io.Stdout
 	cmd.Stderr = a.io.Stderr
-	return a.normalizeExitError(cmd.Run())
+
+	err := cmd.Run()
+	if len(cfg.Command) > 0 {
+		// A one-shot command: `container run` exits with the command's status, and its own
+		// diagnostics have already been streamed to the user.
+		return runCLIExitError(err, cfg.Command)
+	}
+	return a.normalizeExitError(err)
 }
 
 func (a *AppleRuntime) StartInteractive(name string) error {

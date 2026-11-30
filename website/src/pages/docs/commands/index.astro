@@ -78,6 +78,20 @@ import Prose from '../../../components/Prose.astro';
     </ul>
     <p>The project directory is mounted at <code>/workspace</code> inside the container.</p>
 
+    <h3><code>glovebox run -- &lt;command&gt;</code></h3>
+    <p>Everything after <code>--</code> is a command to run inside the container instead of opening an interactive session, in the project's existing container when there is one. Glovebox never re-parses the command, so options after <code>--</code> belong to it; at most one directory may appear before <code>--</code>.</p>
+    <pre><code>glovebox run -- claude -c "Do the thing"
+glovebox run --fresh -y -- make test
+glovebox run ~/projects/my-app -- ls -la
+glovebox run --rm -- pip install requests</code></pre>
+    <ul>
+      <li><strong>stdout is the command's:</strong> the banner, profile and drift warnings, the change summary and any image build log go to stderr, so <code>glovebox run -- cat file | wc -l</code> pipes exactly what the command printed</li>
+      <li><strong>Exit status:</strong> the command's status becomes glovebox's (a command that exits <code>125</code> exits <code>125</code>, except where the command is the container's init process, where <code>125</code> is also the CLI's own code); glovebox's own failures give a plain error and exit <code>1</code></li>
+      <li><strong>Ctrl-C:</strong> interrupts stop the container glovebox started for the command (even one interrupted while starting) and the run exits <code>130</code> (<code>143</code> after <code>SIGTERM</code>). Glovebox only stops containers it started: a container it started is stopped when the command ends even if another session joined it, and an interrupted command in an already-running container keeps running there</li>
+      <li>Glovebox does not prompt while a command owns stdin: <code>--fresh</code> needs <code>-y</code>/<code>--yes</code>, a missing base profile is reported as &ldquo;run <code>glovebox init --base</code> first&rdquo;, and a rebuild that needs a confirmation as &ldquo;run <code>glovebox build</code> first&rdquo;</li>
+      <li>Apple Containers cannot create or start a container without an attached session: there, run the command with <code>--fresh</code> or <code>--rm</code></li>
+    </ul>
+
     <h3><code>glovebox clone &lt;repo&gt;</code></h3>
     <p>Clones a git repository and immediately starts a Glovebox session in it.</p>
     <p>Repository can be:</p>

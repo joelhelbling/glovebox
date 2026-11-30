@@ -1,6 +1,7 @@
 package runtime
 
 import (
+	"bytes"
 	"errors"
 	"strings"
 	"testing"
@@ -313,6 +314,7 @@ func TestAppleRuntime_buildRunArgs(t *testing.T) {
 		})
 
 		argsStr := strings.Join(args, " ")
+		// An interactive run always gets a pseudo-TTY, whether Glovebox is at a terminal or not.
 		for _, want := range []string{
 			"run", "-it",
 			"--name my-container",
@@ -332,6 +334,20 @@ func TestAppleRuntime_buildRunArgs(t *testing.T) {
 		// Image should be last
 		if args[len(args)-1] != "my-image:latest" {
 			t.Errorf("expected image as last arg, got %q", args[len(args)-1])
+		}
+	})
+
+	t.Run("only a run carrying a command is terminal-aware", func(t *testing.T) {
+		args := rt.buildRunArgs(RunConfig{
+			ContainerName: "test",
+			ImageName:     "test:latest",
+			HostPath:      "/path",
+			WorkspacePath: "/workspace",
+			Command:       []string{"make", "test"},
+		})
+		// Stdio{} is not a terminal, so `container run` must not be given a -t it would refuse.
+		if args[1] != "-i" {
+			t.Errorf("expected -i for a command run without a terminal, got %v", args)
 		}
 	})
 
@@ -662,6 +678,260 @@ func TestAppleRuntime_parseImageListJSON(t *testing.T) {
 	t.Run("invalid JSON returns error", func(t *testing.T) {
 		if _, err := parseImageListJSON([]byte(`{bad`), "glovebox:*"); err == nil {
 			t.Error("expected error for invalid JSON")
+		}
+	})
+}
+
+func TestAppleRuntime_runArgs(t *testing.T) {
+	t.Run("pseudo-TTY only when attached to a terminal", func(t *testing.T) {
+		if got := appleRunArgs(ttyFlag(true), RunConfig{ContainerName: "c", ImageName: "img:1"}); got[1] != "-it" {
+			t.Errorf("at a terminal expected -it, got %q", got[1])
+		}
+		if got := appleRunArgs(ttyFlag(false), RunConfig{ContainerName: "c", ImageName: "img:1"}); got[1] != "-i" {
+			t.Errorf("without a terminal expected -i, got %q", got[1])
+		}
+	})
+
+	t.Run("command argv follows the image verbatim", func(t *testing.T) {
+		args := appleRunArgs("-it", RunConfig{
+			ContainerName: "c",
+			ImageName:     "img:1",
+			Command:       []string{"claude", "-c", "Do the thing", "--verbose"},
+		})
+		want := []string{"claude", "-c", "Do the thing", "--verbose"}
+		got := args[len(args)-len(want):]
+		if strings.Join(got, "\x00") != strings.Join(want, "\x00") {
+			t.Errorf("argv = %q, want %q (full args: %v)", got, want, args)
+		}
+		if args[len(args)-len(want)-1] != "img:1" {
+			t.Errorf("argv should come directly after the image, got: %v", args)
+		}
+	})
+}
+
+func TestAppleRuntime_execArgs(t *testing.T) {
+	got := appleExecArgs("-it", "glovebox-app-12345678", "/app", []string{"claude", "-c", "Do the thing"})
+	want := []string{"exec", "-it", "-w", "/app", "glovebox-app-12345678", "claude", "-c", "Do the thing"}
+	if strings.Join(got, "\x00") != strings.Join(want, "\x00") {
+		t.Errorf("got %q, want %q", got, want)
+	}
+
+	// `container exec` captures everything after the container id verbatim, so a literal `--`
+	// would be passed to the command instead of terminating option parsing.
+	got = appleExecArgs("-i", "c", "", []string{"ls", "--", "-la"})
+	want = []string{"exec", "-i", "c", "ls", "--", "-la"}
+	if strings.Join(got, "\x00") != strings.Join(want, "\x00") {
+		t.Errorf("got %q, want %q", got, want)
+	}
+}
+
+// TestAppleRuntime_BuildImage_buildOutput covers Stdio.Build in the Apple runtime as well: the
+// build log goes to Build when one is given, and to Stdout when it is not.
+func TestAppleRuntime_BuildImage_buildOutput(t *testing.T) {
+	// `container build` needs the builder up first, which is what ensureBuilder checks.
+	buildCLI := `case "$1" in
+  builder) exit 0;;
+  build) printf 'Building image glovebox:base\nstep 1/2\n'; printf 'builder warning\n' >&2; exit 0;;
+esac
+exit 0`
+
+	t.Run("the build log goes to Stdio.Build when one is given", func(t *testing.T) {
+		withFakeCLIScript(t, "container", buildCLI)
+
+		var stdout, build, stderr bytes.Buffer
+		err := NewApple(Stdio{Stdout: &stdout, Stderr: &stderr, Build: &build}).
+			BuildImage("/tmp/Dockerfile", "/ctx", "glovebox:base")
+		if err != nil {
+			t.Fatalf("BuildImage: %v", err)
+		}
+
+		if !strings.Contains(build.String(), "step 1/2") {
+			t.Errorf("Stdio.Build = %q, want the build log", build.String())
+		}
+		if stdout.Len() != 0 {
+			t.Errorf("Stdout = %q, want it free of the build log for the command's own output", stdout.String())
+		}
+		if !strings.Contains(stderr.String(), "builder warning") {
+			t.Errorf("Stderr = %q, want the CLI's stderr", stderr.String())
+		}
+	})
+
+	t.Run("the build log falls back to Stdout when Build is nil", func(t *testing.T) {
+		withFakeCLIScript(t, "container", buildCLI)
+
+		var stdout, stderr bytes.Buffer
+		if err := NewApple(Stdio{Stdout: &stdout, Stderr: &stderr}).BuildImage("/tmp/Dockerfile", "/ctx", "glovebox:base"); err != nil {
+			t.Fatalf("BuildImage: %v", err)
+		}
+		if !strings.Contains(stdout.String(), "step 1/2") {
+			t.Errorf("Stdout = %q, want the build log where it has always gone", stdout.String())
+		}
+	})
+
+	// Stdio.Build is for image builds only: container output still belongs on Stdout.
+	t.Run("container output is never routed to Stdio.Build", func(t *testing.T) {
+		withFakeCLIScript(t, "container", `case "$1" in
+  inspect) echo '[{"status": {"state": "running"}}]'; exit 0;;
+  exec) printf 'command output\n'; exit 0;;
+  run) printf 'init process output\n'; exit 0;;
+esac
+exit 0`)
+
+		var stdout, build bytes.Buffer
+		rt := NewApple(Stdio{Stdout: &stdout, Stderr: &bytes.Buffer{}, Build: &build})
+
+		if err := rt.ExecCommand("glovebox-app-12345678", "/app", []string{"make"}); err != nil {
+			t.Fatalf("ExecCommand: %v", err)
+		}
+		if err := rt.RunInteractive(RunConfig{ContainerName: "c", ImageName: "img:1"}); err != nil {
+			t.Fatalf("RunInteractive: %v", err)
+		}
+
+		got := stdout.String()
+		if !strings.Contains(got, "command output") || !strings.Contains(got, "init process output") {
+			t.Errorf("Stdout = %q, want the container's output", got)
+		}
+		if build.Len() != 0 {
+			t.Errorf("Stdio.Build = %q, want it reserved for image builds", build.String())
+		}
+	})
+}
+
+func TestAppleRuntime_AsCommandRunner(t *testing.T) {
+	if _, ok := AsCommandRunner(NewApple(Stdio{})); !ok {
+		t.Error("AppleRuntime should implement CommandRunner")
+	}
+}
+
+func TestAppleRuntime_CreateDetached(t *testing.T) {
+	err := NewApple(Stdio{}).CreateDetached(RunConfig{ContainerName: "c", ImageName: "img:1"})
+	if !errors.Is(err, ErrNotSupported) {
+		t.Errorf("expected ErrNotSupported, got %v", err)
+	}
+}
+
+func TestAppleRuntime_ExecCommand(t *testing.T) {
+	t.Run("running container is exec'd into", func(t *testing.T) {
+		logPath := withFakeCLIScript(t, "container", `case "$1" in
+  inspect) echo '[{"status": {"state": "running"}}]'; exit 0;;
+  exec) exit 7;;
+esac
+exit 0`)
+
+		err := NewApple(Stdio{}).ExecCommand("glovebox-app-12345678", "/app", []string{"make", "test"})
+
+		var status *CommandExitError
+		if !errors.As(err, &status) {
+			t.Fatalf("expected CommandExitError, got %v", err)
+		}
+		if status.Code != 7 {
+			t.Errorf("Code = %d, want 7", status.Code)
+		}
+
+		calls := fakeCLICalls(t, logPath)
+		want := []string{
+			"inspect glovebox-app-12345678",
+			"exec -i -w /app glovebox-app-12345678 make test",
+		}
+		if len(calls) != len(want) {
+			t.Fatalf("calls = %q, want %q", calls, want)
+		}
+		for i := range want {
+			if calls[i] != want[i] {
+				t.Errorf("call[%d] = %q, want %q", i, calls[i], want[i])
+			}
+		}
+	})
+
+	t.Run("stopped container cannot host a one-shot command", func(t *testing.T) {
+		withFakeCLIScript(t, "container", `case "$1" in
+  inspect) echo '[]'; exit 0;;
+esac
+exit 0`)
+
+		err := NewApple(Stdio{}).ExecCommand("glovebox-app-12345678", "/app", []string{"make"})
+		if !errors.Is(err, ErrContainerNotRunnable) {
+			t.Errorf("expected ErrContainerNotRunnable, got %v", err)
+		}
+	})
+
+	t.Run("exit 125 from an exec is the command's own status", func(t *testing.T) {
+		withFakeCLIScript(t, "container", `case "$1" in
+  inspect) echo '[{"status": {"state": "running"}}]'; exit 0;;
+  exec) exit 125;;
+esac
+exit 0`)
+
+		// Unlike `container run`, `container exec` can only exit non-zero because of the process it
+		// started, so 125 must be mirrored, not reported as a CLI failure.
+		err := NewApple(Stdio{}).ExecCommand("glovebox-app-12345678", "/app", []string{"make"})
+		var status *CommandExitError
+		if !errors.As(err, &status) {
+			t.Fatalf("expected CommandExitError{125}, got %v", err)
+		}
+		if status.Code != 125 {
+			t.Errorf("Code = %d, want 125", status.Code)
+		}
+	})
+}
+
+func TestAppleRuntime_RunInteractive_commandStatus(t *testing.T) {
+	t.Run("one-shot command reports its exit status", func(t *testing.T) {
+		logPath := withFakeCLIScript(t, "container", "exit 3")
+
+		err := NewApple(Stdio{}).RunInteractive(RunConfig{
+			ContainerName: "c",
+			ImageName:     "img:1",
+			Command:       []string{"make", "test"},
+		})
+		var status *CommandExitError
+		if !errors.As(err, &status) {
+			t.Fatalf("expected CommandExitError, got %v", err)
+		}
+		if status.Code != 3 {
+			t.Errorf("Code = %d, want 3", status.Code)
+		}
+
+		calls := fakeCLICalls(t, logPath)
+		if len(calls) != 1 {
+			t.Fatalf("calls = %q, want one 'container run' call", calls)
+		}
+		if !strings.HasPrefix(calls[0], "run -i ") {
+			t.Errorf("expected 'run -i ...' without a terminal, got: %s", calls[0])
+		}
+		if !strings.HasSuffix(calls[0], "img:1 make test") {
+			t.Errorf("the command should be the container's init process args, got: %s", calls[0])
+		}
+	})
+
+	t.Run("interactive run keeps its existing exit handling", func(t *testing.T) {
+		logPath := withFakeCLIScript(t, "container", "exit 3")
+
+		if err := NewApple(Stdio{}).RunInteractive(RunConfig{ContainerName: "c", ImageName: "img:1"}); err != nil {
+			t.Errorf("expected the interactive path to keep normalizing exit codes, got %v", err)
+		}
+
+		calls := fakeCLICalls(t, logPath)
+		if len(calls) != 1 || !strings.HasSuffix(calls[0], "img:1") {
+			t.Errorf("an interactive run should not append a command, got: %q", calls)
+		}
+	})
+
+	t.Run("the CLI's own failures are not the command's status", func(t *testing.T) {
+		withFakeCLIScript(t, "container", "echo 'Error: image not found: img:1' >&2; exit 125")
+
+		// `container run` reserves 125 for its own failures, unlike `container exec`.
+		err := NewApple(Stdio{}).RunInteractive(RunConfig{
+			ContainerName: "c",
+			ImageName:     "img:1",
+			Command:       []string{"make", "test"},
+		})
+		var status *CommandExitError
+		if errors.As(err, &status) {
+			t.Errorf("exit 125 from run is the CLI's own failure and must not look like a command status: %v", err)
+		}
+		if err == nil {
+			t.Error("expected an error")
 		}
 	})
 }

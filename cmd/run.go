@@ -20,10 +20,79 @@ var (
 	runFresh bool
 	runRM    bool
 	runYes   bool
+
+	// exitFunc is how a one-shot command's exit status becomes glovebox's own. Tests replace it.
+	exitFunc = os.Exit
+
+	// chatterToStderr is true while a one-shot command (everything after `--`) owns stdout. Every
+	// piece of glovebox's own output then goes to stderr instead, so `glovebox run -- cmd | pipe`
+	// receives only the command's output. Set at the top of runRun, reset in tests.
+	chatterToStderr = false
 )
 
+// errStdinOwnedByCommand is returned wherever glovebox would have to prompt but the stdin belongs
+// to the one-shot command being run. Callers wrap it with the guidance the user actually needs;
+// runRun and runBuild silence usage for it the same way the --fresh guard does.
+var errStdinOwnedByCommand = errors.New("glovebox does not prompt while a command owns stdin")
+
+// chatterf prints a line of glovebox chatter: yellow on stdout for an interactive session, and
+// plain text on stderr in command mode, where stdout belongs to the command being run.
+func chatterf(format string, args ...any) {
+	if chatterToStderr {
+		fmt.Fprintf(os.Stderr, format, args...)
+		return
+	}
+	colorYellow.Printf(format, args...)
+}
+
+// chatterBlock prints an already-rendered block (banners, warnings, summaries): verbatim on stdout
+// for an interactive session, verbatim on stderr in command mode.
+func chatterBlock(rendered string) {
+	if chatterToStderr {
+		fmt.Fprint(os.Stderr, rendered)
+		return
+	}
+	fmt.Print(rendered)
+}
+
+// chatterGreenf prints a success line (built images, written files): green on stdout for an
+// interactive session, plain text on stderr in command mode.
+func chatterGreenf(format string, args ...any) {
+	if chatterToStderr {
+		fmt.Fprintf(os.Stderr, format, args...)
+		return
+	}
+	colorGreen.Printf(format, args...)
+}
+
+// chatterPlainf prints an uncolored line: verbatim on stdout for an interactive session, verbatim
+// on stderr in command mode.
+func chatterPlainf(format string, args ...any) {
+	if chatterToStderr {
+		fmt.Fprintf(os.Stderr, format, args...)
+		return
+	}
+	fmt.Printf(format, args...)
+}
+
+// chatterWriter is the stream glovebox's own output belongs on, for the case where that output is
+// produced by handing a stream to something else (build's `diff` subprocess).
+func chatterWriter() *os.File {
+	if chatterToStderr {
+		return os.Stderr
+	}
+	return os.Stdout
+}
+
+// promptBlockedByCommand reports whether an interactive prompt would eat the stdin that a
+// one-shot command (everything after `--`) is holding. When it is true, glovebox explains instead
+// of asking, and reads nothing.
+func promptBlockedByCommand() bool {
+	return chatterToStderr && !runtime.StdinIsTerminal()
+}
+
 var runCmd = &cobra.Command{
-	Use:   "run [directory]",
+	Use:   "run [directory] [-- command ...]",
 	Short: "Run glovebox container with a mounted directory",
 	Long: `Run the glovebox container with the specified directory mounted as workspace.
 
@@ -42,17 +111,49 @@ if any were detected.
 Use --fresh to recreate the project's persistent container from the current
 image (pass -y/--yes to skip confirmation prompts).
 Use --rm to launch an ephemeral container that is removed on exit without
-touching the project's persistent container.`,
-	Args: cobra.MaximumNArgs(1),
+touching the project's persistent container.
+
+Everything after -- is a command to run inside the container instead of opening
+an interactive shell, for example:
+
+  glovebox run -- claude -c "Do the thing"
+  glovebox run --fresh -- make test
+
+The command is passed to the container as an argument list, so quoting and
+options belong to it and not to glovebox. Its exit status becomes glovebox's
+exit status.`,
+	Args: validateRunArgs,
 	RunE: runRun,
 }
 
+// validateRunArgs keeps cobra's own wording for the interactive form - `glovebox run a b` still
+// fails with "accepts at most 1 arg(s), received 2" - and only adds the rule specific to command
+// mode: at most one directory may appear before the `--` terminator. Cobra resolves the
+// terminator (ArgsLenAtDash) while parsing flags, so it is already available here.
+func validateRunArgs(c *cobra.Command, args []string) error {
+	if dash := c.ArgsLenAtDash(); dash >= 0 {
+		if dash > 1 {
+			return fmt.Errorf("expected at most one directory before --, got %d arguments: %s", dash, strings.Join(args[:dash], " "))
+		}
+		return nil
+	}
+	return cobra.MaximumNArgs(1)(c, args)
+}
+
 func init() {
+	bindRunFlags()
+	runCmd.MarkFlagsMutuallyExclusive("fresh", "rm")
+	rootCmd.AddCommand(runCmd)
+}
+
+// bindRunFlags binds runCmd's flags to the package variables. It is separate from init so tests can
+// rebind after rebuilding the flag set: pflag records the position of `--` when a FlagSet is
+// created, not when it is parsed, so a flag set reused across several invocations in one process
+// keeps reporting the previous invocation's ArgsLenAtDash.
+func bindRunFlags() {
 	runCmd.Flags().BoolVar(&runFresh, "fresh", false, "Recreate the project's persistent container from the current image")
 	runCmd.Flags().BoolVar(&runRM, "rm", false, "Run an ephemeral container that is automatically removed on exit")
 	runCmd.Flags().BoolVarP(&runYes, "yes", "y", false, "Skip confirmation prompts (e.g., when using --fresh)")
-	runCmd.MarkFlagsMutuallyExclusive("fresh", "rm")
-	rootCmd.AddCommand(runCmd)
 }
 
 func runRun(cmd *cobra.Command, args []string) error {
@@ -60,14 +161,25 @@ func runRun(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("--fresh and --rm cannot be used together")
 	}
 
-	if err := ensureRuntime(); err != nil {
-		return err
+	// Split at `--`: everything after it is a command to run inside the container. It stays an
+	// argument list end to end - no shell re-splits or re-quotes it.
+	argsLenAtDash := -1
+	if cmd != nil {
+		argsLenAtDash = cmd.ArgsLenAtDash()
 	}
 
-	// Determine target directory
-	targetDir := "."
-	if len(args) > 0 {
-		targetDir = args[0]
+	chatterToStderr = argsLenAtDash >= 0
+
+	targetDir, command, splitErr := splitRunArgs(args, argsLenAtDash)
+	if splitErr != nil {
+		if cmd != nil {
+			cmd.SilenceUsage = true
+		}
+		return splitErr
+	}
+
+	if err := ensureRuntime(); err != nil {
+		return err
 	}
 
 	// Resolve to absolute path
@@ -88,7 +200,7 @@ func runRun(cmd *cobra.Command, args []string) error {
 	// Determine which image to use (and fetch its current digest in one inspect call)
 	imageName, imageDigest, err := determineImage(absPath)
 	if err != nil {
-		if errors.Is(err, ErrAborted) && cmd != nil {
+		if (errors.Is(err, ErrAborted) || errors.Is(err, errStdinOwnedByCommand)) && cmd != nil {
 			cmd.SilenceUsage = true
 		}
 		return err
@@ -107,7 +219,7 @@ func runRun(cmd *cobra.Command, args []string) error {
 		passthroughVars := collectHostPassthroughVars(absPath)
 
 		banner := ui.NewBanner()
-		banner.Print(ui.BannerInfo{
+		chatterBlock(banner.Render(ui.BannerInfo{
 			Workspace:       collapsePath(absPath),
 			OS:              osName,
 			Runtime:         rt.Name(),
@@ -115,11 +227,13 @@ func runRun(cmd *cobra.Command, args []string) error {
 			Container:       containerName,
 			ContainerStatus: "ephemeral",
 			PassthroughEnv:  passthroughVars,
-		})
+		}))
 
 		printProfileDriftWarnings(absPath)
 
-		return createAndStartContainerWithEnv(containerName, imageName, absPath, workspacePath, true)
+		// Ephemeral containers are removed by the runtime, so there is no container left to
+		// summarize afterwards - just mirror the command's exit status.
+		return reportCommandStatus(rt.RunInteractive(buildRunConfig(containerName, imageName, absPath, workspacePath, true, command)), nil)
 	}
 
 	// Persistent mode
@@ -138,6 +252,14 @@ func runRun(cmd *cobra.Command, args []string) error {
 		}
 
 		if !runYes {
+			// In command mode stdin belongs to the command, so there is nothing to confirm with
+			// unless the caller already said yes.
+			if len(command) > 0 && !runtime.StdinIsTerminal() {
+				if cmd != nil {
+					cmd.SilenceUsage = true
+				}
+				return fmt.Errorf("--fresh with a command needs -y/--yes: the confirmation prompt would consume the command's input")
+			}
 			if err := confirmFreshDiscard(containerName, workspacePath); err != nil {
 				if errors.Is(err, ErrAborted) && cmd != nil {
 					cmd.SilenceUsage = true
@@ -170,7 +292,7 @@ func runRun(cmd *cobra.Command, args []string) error {
 
 	// Display the banner
 	banner := ui.NewBanner()
-	banner.Print(ui.BannerInfo{
+	chatterBlock(banner.Render(ui.BannerInfo{
 		Workspace:       collapsePath(absPath),
 		OS:              osName,
 		Runtime:         rt.Name(),
@@ -178,7 +300,7 @@ func runRun(cmd *cobra.Command, args []string) error {
 		Container:       containerName,
 		ContainerStatus: containerStatus,
 		PassthroughEnv:  passthroughVars,
-	})
+	}))
 
 	// Print non-blocking profile drift warnings
 	printProfileDriftWarnings(absPath)
@@ -188,17 +310,22 @@ func runRun(cmd *cobra.Command, args []string) error {
 		cDrift := checkContainerDrift(absPath, state, imageDigest)
 		prompt := ui.NewPrompt()
 		if cDrift.ImageStale {
-			fmt.Print(prompt.RenderWarning(fmt.Sprintf(
+			chatterBlock(prompt.RenderWarning(fmt.Sprintf(
 				`Container was created from an older version of %s. Run "glovebox run --fresh" or "glovebox reset" to recreate it.`,
 				imageName,
 			)))
 		}
 		if cDrift.HasEnvDrift() {
-			fmt.Print(prompt.RenderWarning(fmt.Sprintf(
+			chatterBlock(prompt.RenderWarning(fmt.Sprintf(
 				`Container environment is out of date (%s). Run "glovebox run --fresh" or "glovebox reset" to recreate it.`,
 				cDrift.FormatEnvSummary(),
 			)))
 		}
+	}
+
+	// One-shot command mode: run the command in the container instead of attaching a shell.
+	if len(command) > 0 {
+		return runCommandInContainer(containerName, imageName, absPath, workspacePath, state, command)
 	}
 
 	if state.Running {
@@ -226,7 +353,7 @@ func runRun(cmd *cobra.Command, args []string) error {
 func collectHostPassthroughVars(absPath string) []string {
 	passthroughEnv, err := profile.EffectivePassthroughEnv(absPath)
 	if err != nil {
-		colorYellow.Printf("Warning: could not load passthrough env: %v\n", err)
+		chatterf("Warning: could not load passthrough env: %v\n", err)
 		return nil
 	}
 	var vars []string
@@ -245,7 +372,7 @@ func printProfileDriftWarnings(absPath string) {
 	}
 	prompt := ui.NewPrompt()
 	for _, w := range warnings {
-		fmt.Print(prompt.RenderWarning(w))
+		chatterBlock(prompt.RenderWarning(w))
 	}
 }
 
@@ -253,10 +380,10 @@ func confirmFreshDiscard(containerName, workspacePath string) error {
 	if rt.Capabilities().SupportsDiff {
 		changes, err := getContainerDiff(containerName)
 		if err != nil {
-			colorYellow.Printf("Warning: could not check container for uncommitted changes: %v\n", err)
-			fmt.Print("Discard existing container and start fresh? [y/N]: ")
+			chatterf("Warning: could not check container for uncommitted changes: %v\n", err)
+			chatterBlock("Discard existing container and start fresh? [y/N]: ")
 			if !confirmPrompt() {
-				fmt.Println("Aborted.")
+				chatterBlock("Aborted.\n")
 				return ErrAborted
 			}
 			return nil
@@ -267,13 +394,13 @@ func confirmFreshDiscard(containerName, workspacePath string) error {
 			return nil
 		}
 
-		colorYellow.Println("⚠ Container has uncommitted changes:")
+		chatterf("⚠ Container has uncommitted changes:\n")
 		for _, item := range summary {
-			fmt.Printf("  - %s\n", item)
+			chatterBlock(fmt.Sprintf("  - %s\n", item))
 		}
-		fmt.Print("Discard uncommitted changes and start fresh? [y/N]: ")
+		chatterBlock("Discard uncommitted changes and start fresh? [y/N]: ")
 		if !confirmPrompt() {
-			fmt.Println("Aborted.")
+			chatterBlock("Aborted.\n")
 			return ErrAborted
 		}
 		return nil
@@ -281,11 +408,115 @@ func confirmFreshDiscard(containerName, workspacePath string) error {
 
 	// Runtime does not support filesystem diff (e.g., Apple Containers):
 	// prompt because Glovebox cannot prove the container has no uncommitted changes.
-	colorYellow.Printf("⚠ Cannot inspect uncommitted changes on %s.\n", rt.Name())
-	fmt.Print("Discard existing container and start fresh? [y/N]: ")
+	chatterf("⚠ Cannot inspect uncommitted changes on %s.\n", rt.Name())
+	chatterBlock("Discard existing container and start fresh? [y/N]: ")
 	if !confirmPrompt() {
-		fmt.Println("Aborted.")
+		chatterBlock("Aborted.\n")
 		return ErrAborted
+	}
+	return nil
+}
+
+// splitRunArgs splits cobra's positional arguments at the `--` terminator. Before it, at most
+// one workspace directory is accepted; after it is the command and its own arguments, which
+// glovebox never re-parses.
+//
+// argsLenAtDash is cobra's index into args where the post-`--` arguments begin, or -1 when the
+// command line had no `--`.
+func splitRunArgs(args []string, argsLenAtDash int) (string, []string, error) {
+	dirArgs := args
+	var command []string
+
+	if argsLenAtDash >= 0 {
+		dirArgs = args[:argsLenAtDash]
+		command = args[argsLenAtDash:]
+		if len(command) == 0 {
+			return ".", nil, fmt.Errorf("no command given after --")
+		}
+	}
+
+	if len(dirArgs) > 1 {
+		return ".", nil, fmt.Errorf("expected at most one directory before --, got %d arguments: %s", len(dirArgs), strings.Join(dirArgs, " "))
+	}
+
+	targetDir := "."
+	if len(dirArgs) > 0 {
+		targetDir = dirArgs[0]
+	}
+	return targetDir, command, nil
+}
+
+// runCommandInContainer runs a one-shot command in the project's container instead of opening an
+// interactive session, then shows the same change summary an interactive session would and exits
+// with the command's status.
+func runCommandInContainer(containerName, imageName, absPath, workspacePath string, state *runtime.ContainerState, command []string) error {
+	runner, canExec := runtime.AsCommandRunner(rt)
+
+	if !state.Exists {
+		cfg := buildRunConfig(containerName, imageName, absPath, workspacePath, false, command)
+
+		// Create the container without running anything, so it keeps the image's default shell as
+		// its init process: the command runs the same way it would in an existing container, and a
+		// later `glovebox run` still opens a shell instead of replaying this command.
+		if canExec {
+			if err := runner.CreateDetached(cfg); err != nil {
+				if !errors.Is(err, runtime.ErrNotSupported) {
+					return err
+				}
+				// No way to create a container without running it (Apple Containers): run the
+				// command as the container's init process instead.
+				return runCommandAsInitProcess(cfg, containerName, imageName, workspacePath)
+			}
+			return reportCommandStatus(runner.ExecCommand(containerName, workspacePath, command), func() error {
+				return handlePostExit(containerName, imageName, workspacePath)
+			})
+		}
+		return runCommandAsInitProcess(cfg, containerName, imageName, workspacePath)
+	}
+
+	if !canExec {
+		return fmt.Errorf("the %s runtime cannot run a command in an existing container; run interactively, or use --rm to run it in a throwaway container", rt.Name())
+	}
+
+	runErr := runner.ExecCommand(containerName, workspacePath, command)
+	if errors.Is(runErr, runtime.ErrContainerNotRunnable) {
+		return fmt.Errorf("%w; try \"glovebox run --fresh -- %s\" to run it in a container created for the command, or --rm for a throwaway container", runErr, strings.Join(command, " "))
+	}
+
+	return reportCommandStatus(runErr, func() error {
+		return handlePostExit(containerName, imageName, workspacePath)
+	})
+}
+
+// runCommandAsInitProcess runs the command as the container's init process, for runtimes that
+// cannot create a container without running it. The command becomes the container's recorded
+// default process.
+func runCommandAsInitProcess(cfg runtime.RunConfig, containerName, imageName, workspacePath string) error {
+	return reportCommandStatus(rt.RunInteractive(cfg), func() error {
+		return handlePostExit(containerName, imageName, workspacePath)
+	})
+}
+
+// reportCommandStatus makes a one-shot command's exit status glovebox's own exit code. The
+// postExit summary runs first so a failed command still reports the changes it made. A failure
+// that is not a command status is returned unchanged, as it would be for an interactive session.
+func reportCommandStatus(err error, postExit func() error) error {
+	var statusErr *runtime.CommandExitError
+	if errors.As(err, &statusErr) {
+		if postExit != nil {
+			if summaryErr := postExit(); summaryErr != nil {
+				chatterf("Warning: %v\n", summaryErr)
+			}
+		}
+		// The command already reported its own failure; glovebox only mirrors its status.
+		exitFunc(statusErr.Code)
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if postExit != nil {
+		return postExit()
 	}
 	return nil
 }
@@ -303,6 +534,13 @@ func startContainer(name, hostPath, workspacePath string) error {
 // createAndStartContainerWithEnv creates a new container with effective passthrough env vars
 // and stamps the glovebox.passthrough_env label.
 func createAndStartContainerWithEnv(name, imageName, hostPath, workspacePath string, remove bool) error {
+	return rt.RunInteractive(buildRunConfig(name, imageName, hostPath, workspacePath, remove, nil))
+}
+
+// buildRunConfig assembles the runtime configuration for a project container, resolving
+// passthrough env vars and stamping the glovebox.passthrough_env label. When command is non-empty
+// it is the argv to run inside the container instead of the image's default interactive shell.
+func buildRunConfig(name, imageName, hostPath, workspacePath string, remove bool, command []string) runtime.RunConfig {
 	passthroughEnv, err := profile.EffectivePassthroughEnv(hostPath)
 	if err != nil {
 		passthroughEnv = nil
@@ -323,7 +561,7 @@ func createAndStartContainerWithEnv(name, imageName, hostPath, workspacePath str
 		runtime.PassthroughEnvLabel: strings.Join(injectedKeys, ","),
 	}
 
-	return rt.RunInteractive(runtime.RunConfig{
+	return runtime.RunConfig{
 		ContainerName: name,
 		ImageName:     imageName,
 		HostPath:      hostPath,
@@ -332,7 +570,8 @@ func createAndStartContainerWithEnv(name, imageName, hostPath, workspacePath str
 		Labels:        labels,
 		Hostname:      "glovebox",
 		Remove:        remove,
-	})
+		Command:       command,
+	}
 }
 
 // handlePostExit shows a summary of container changes (no prompt)
@@ -342,7 +581,7 @@ func handlePostExit(containerName, imageName, workspacePath string) error {
 	if err != nil {
 		// Don't fail on diff errors, just show simple exit
 		prompt := ui.NewPrompt()
-		prompt.PrintExitSummary(nil)
+		chatterBlock(prompt.RenderExitSummary(nil))
 		return nil
 	}
 
@@ -351,7 +590,7 @@ func handlePostExit(containerName, imageName, workspacePath string) error {
 
 	// Display the exit summary (with or without changes)
 	prompt := ui.NewPrompt()
-	prompt.PrintExitSummary(summary)
+	chatterBlock(prompt.RenderExitSummary(summary))
 
 	return nil
 }
@@ -723,11 +962,11 @@ func determineImage(dir string) (string, string, error) {
 			return "", "", fmt.Errorf("checking base image glovebox:base: %w", baseErr)
 		}
 
-		colorYellow.Printf("Project image %s not found. Building...\n\n", imageName)
+		chatterf("Project image %s not found. Building...\n\n", imageName)
 		if err := buildProjectImage(projectProfile); err != nil {
 			return "", "", fmt.Errorf("building project image: %w", err)
 		}
-		fmt.Println()
+		chatterBlock("\n")
 
 		imgDigest, _ = rt.GetImageDigest(imageName)
 		return imageName, imgDigest, nil
@@ -746,11 +985,11 @@ func determineImage(dir string) (string, string, error) {
 		return "", "", err
 	}
 
-	colorYellow.Println("Base image glovebox:base not found. Building...")
+	chatterf("Base image glovebox:base not found. Building...\n")
 	if err := buildBaseImage(); err != nil {
 		return "", "", fmt.Errorf("building base image: %w", err)
 	}
-	fmt.Println()
+	chatterBlock("\n")
 
 	imgDigest, _ = rt.GetImageDigest("glovebox:base")
 	return "glovebox:base", imgDigest, nil
@@ -767,9 +1006,15 @@ func ensureGlobalProfileHandoff() error {
 		return nil
 	}
 
+	// A one-shot command owns stdin, so there is nothing to prompt with: a prompt would eat the
+	// command's input. Tell the user to set up a base profile instead.
+	if promptBlockedByCommand() {
+		return fmt.Errorf("no glovebox base profile found; run 'glovebox init --base' first: %w", errStdinOwnedByCommand)
+	}
+
 	reader := bufio.NewReader(promptReader)
-	fmt.Println("No glovebox base profile found.")
-	fmt.Print("Run 'glovebox init --base' now to set up your base environment? [Y/n]: ")
+	chatterBlock("No glovebox base profile found.\n")
+	chatterBlock("Run 'glovebox init --base' now to set up your base environment? [Y/n]: ")
 
 	line, readErr := reader.ReadString('\n')
 	answer := strings.TrimSpace(strings.ToLower(line))

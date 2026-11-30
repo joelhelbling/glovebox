@@ -100,6 +100,63 @@ Behavior:
 
 The project directory is mounted at `/<project-name>` inside the container.
 
+#### Running a command instead of a shell
+
+Everything after `--` is a command to run inside the container instead of opening an
+interactive session:
+
+```bash
+glovebox run -- claude -c "Do the thing"
+glovebox run --fresh -y -- make test
+glovebox run ~/projects/my-app -- ls -la
+glovebox run --rm -- pip install requests
+```
+
+- The command is handed to the container as an argument list. Glovebox never re-parses it, so
+  options after `--` belong to the command (`--fresh` after `--` is the command's flag, not
+  glovebox's). At most one directory may appear before `--`; more than one is an error.
+- The command's exit status becomes glovebox's exit status, so it works in scripts and CI: a
+  command that exits `125` exits `125`. (`125` is also the container CLI's own failure code, so on
+  the paths where the command *is* the container's init process - `--rm`, and a new container on
+  Apple Containers - the two cannot be told apart.) When it is glovebox's own tooling that fails
+  instead (missing image, container name already in use, daemon problems), you get a plain error
+  and exit `1`.
+- The command runs in the project's existing container when there is one, so tools you
+  installed earlier are still there. On Docker a new container is created and started detached
+  (created with a TTY so its shell init stays alive), so a later plain `glovebox run` still
+  opens a shell in it.
+- With `--rm`, the command is the ephemeral container's init process and the container is
+  removed when it exits.
+- In command mode glovebox's own commentary - the banner, profile and drift warnings, the
+  "Session ended" change summary, and the log of an image that has to be built on the way (first
+  run in a project, or after `glovebox clean`) - is written to stderr, so stdout carries only the
+  command's output: `glovebox run -- cat file | wc -l` pipes exactly what the command printed.
+  Diagnostics the container CLI itself writes to stdout (such as `docker exec`'s "not found in
+  $PATH" message) arrive exactly as they would from `docker exec`.
+- A pseudo-TTY is requested only when you are actually at a terminal, and only for command
+  runs; a plain interactive `glovebox run` is unchanged.
+- Interrupting glovebox with Ctrl-C (`SIGINT`/`SIGTERM`) while a one-shot command runs stops the
+  container glovebox started for that command - including one interrupted while it is still
+  starting - and the run exits `130` (`143` after `SIGTERM`) the way a shell reports an
+  interrupted command. Two limits follow from glovebox only stopping containers it started: a
+  container glovebox started for the command is stopped when the command finishes even if another
+  session attached to it in the meantime (that session ends with the container), and when the
+  container was already running glovebox leaves it running, so the interrupted command keeps
+  running inside it.
+- After the command finishes you get the same change summary as after an interactive session; run
+  `glovebox commit` to keep what the command changed. `-y`/`--yes` also skips the `--fresh`
+  confirmation.
+- Glovebox never prompts while a command owns stdin, because a prompt would eat the command's own
+  input: `--fresh` needs `-y`/`--yes`, a missing base profile is reported as "run `glovebox init
+  --base` first", and a Dockerfile or image that would need a rebuild confirmation is reported as
+  "run `glovebox build` first". At a terminal, the usual prompts appear as always.
+- Apple Containers has no way to create a container without running it, and a stopped Apple
+  container only stays alive while a session is attached. There, a command for a new container
+  becomes that container's init process - run `glovebox run --fresh -- <command>` for a clean
+  container, `--rm` for a throwaway one, or plain `glovebox run` afterwards to get a shell back.
+  Glovebox reports this rather than silently failing when an existing stopped Apple container
+  cannot host the command.
+
 ### `glovebox clone <repo>`
 
 Clones a git repository and immediately starts a Glovebox session in it.

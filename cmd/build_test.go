@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"errors"
+	"io"
 	"os"
 	"strings"
 	"testing"
@@ -627,5 +628,296 @@ func TestBuildBuiltDockerfileDigests(t *testing.T) {
 		if reloaded.GetBuiltDockerfileDigest("docker") != "sha256:older-docker-df" {
 			t.Errorf("docker built dockerfile digest should be preserved, got %q", reloaded.GetBuiltDockerfileDigest("docker"))
 		}
+	})
+}
+
+// executeBuildArgs drives the real `glovebox build` command through the real root command.
+func executeBuildArgs(t *testing.T, args ...string) error {
+	t.Helper()
+
+	resetBuildGlobals(t)
+	rootCmd.SetArgs(append([]string{"build"}, args...))
+	t.Cleanup(func() { rootCmd.SetArgs(nil) })
+	return rootCmd.Execute()
+}
+
+// TestBuildChatterStaysOnStdoutOutsideCommandMode pins the other half of the chatter split: when
+// no command owns stdout, glovebox's own build chatter is still printed on stdout exactly as it
+// was before `glovebox run -- <command>` existed.
+func TestBuildChatterStaysOnStdoutOutsideCommandMode(t *testing.T) {
+	// The lines the auto-build path prints: generated Dockerfile, build start, build success.
+	wantChatter := func(t *testing.T, stream, label string, imageName string) {
+		t.Helper()
+		for _, want := range []string{
+			"Generated Dockerfile",
+			"Building image " + imageName,
+			"Image " + imageName + " built successfully",
+		} {
+			if !strings.Contains(stream, want) {
+				t.Errorf("expected %s to contain %q, got %s:\n%s", label, want, label, stream)
+			}
+		}
+	}
+
+	t.Run("plain 'glovebox build' chatter lands on stdout", func(t *testing.T) {
+		resetRunGlobals(t) // also clears chatterToStderr
+		chatterToStderr = false
+		dir := setupProjectDirForRunTest(t) // HOME with a global profile, no project profile
+		t.Chdir(dir)
+
+		rt = &stubRuntime{
+			id:               "docker",
+			name:             "Docker",
+			imageDigests:     map[string]string{},
+			afterBuildDigest: map[string]string{"glovebox:base": "sha256:base-built"},
+		}
+
+		stdout, stderr, err := captureRunStreams(t, func() error {
+			return executeBuildArgs(t)
+		})
+		if err != nil {
+			t.Fatalf("build: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
+		}
+		wantChatter(t, stdout, "stdout", "glovebox:base")
+		if stderr != "" {
+			t.Errorf("nothing of a plain build should move to stderr, got:\n%s", stderr)
+		}
+	})
+
+	t.Run("an interactive run that auto-builds prints its chatter on stdout", func(t *testing.T) {
+		resetRunGlobals(t)
+		chatterToStderr = false
+		dir := setupProjectDirForRunTest(t)
+		imageName := setupProjectProfileForRunTest(t, dir, []string{"os/ubuntu", "tools/tmux-ubuntu"})
+
+		stub := newCommandStubForRunTest(dir, &runtime.ContainerState{Exists: false})
+		stub.afterBuildDigest = map[string]string{imageName: "sha256:project-built"}
+		stub.runOutput = "hello\n"
+		rt = stub
+
+		stdout, stderr, err := captureRunStreams(t, func() error {
+			return executeRunArgs(t, dir)
+		})
+		if err != nil {
+			t.Fatalf("run: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
+		}
+		wantChatter(t, stdout, "stdout", imageName)
+		if strings.Contains(stderr, "Generated Dockerfile") || strings.Contains(stderr, "Building image") {
+			t.Errorf("interactive build chatter must not move to stderr, got:\n%s", stderr)
+		}
+	})
+}
+
+// pipeStdinForTest replaces os.Stdin (and promptReader) with a pipe that already holds data, so a
+// test can prove that a prompt never read it. The returned func closes the write end and reports
+// what is still unread.
+func pipeStdinForTest(t *testing.T, data string) func() string {
+	t.Helper()
+
+	readEnd, writeEnd, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe() error: %v", err)
+	}
+	if _, err := writeEnd.WriteString(data); err != nil {
+		t.Fatalf("writing piped stdin: %v", err)
+	}
+
+	origStdin := os.Stdin
+	os.Stdin = readEnd
+	promptReader = readEnd
+	t.Cleanup(func() {
+		os.Stdin = origStdin
+		_ = readEnd.Close()
+	})
+
+	return func() string {
+		_ = writeEnd.Close()
+		leftover, err := io.ReadAll(readEnd)
+		if err != nil {
+			t.Fatalf("reading leftover stdin: %v", err)
+		}
+		return string(leftover)
+	}
+}
+
+const pipedCommandInput = "DATA1\nDATA2\n"
+
+// TestBuildConfirmationsInCommandMode covers the two confirmations the auto-build path can reach:
+// the commit-overwrite prompt and the modified-Dockerfile action prompt. While a `--` command owns
+// stdin they must explain, not ask - and they must not read a single byte of that stdin. With no
+// command they behave exactly as they always have.
+func TestBuildConfirmationsInCommandMode(t *testing.T) {
+	// overwriteStub reports an image that changed since the last 'glovebox build', which is what
+	// makes buildImage ask "Proceed with rebuild? [y/N]".
+	overwriteStub := func() *stubRuntime {
+		return &stubRuntime{
+			id:           "docker",
+			name:         "Docker",
+			caps:         runtime.Capabilities{SupportsCommit: true},
+			imageDigests: map[string]string{"glovebox:base": "sha256:committed-v2"},
+		}
+	}
+
+	// modifiedDFProfile records the generated Dockerfile's digest and then edits the Dockerfile on
+	// disk, which is what makes buildImage call promptBuildAction.
+	modifiedDFProfile := func(t *testing.T) (*profile.Profile, string, string) {
+		t.Helper()
+		gp, origDF := setupBaseProfileForBuildTest(t)
+		gp.UpdateBuildInfo(digest.Calculate(origDF))
+		gp.Build.ImageName = "glovebox:base"
+		if err := gp.Save(); err != nil {
+			t.Fatal(err)
+		}
+		edited := origDF + "\n# hand edit\n"
+		if err := os.WriteFile(gp.DockerfilePath(), []byte(edited), 0644); err != nil {
+			t.Fatal(err)
+		}
+		// origDF stays the content a build would generate; edited is what is on disk.
+		return gp, origDF, edited
+	}
+
+	// The stub reports the current image digest exactly as the profile recorded it, so the
+	// commit-overwrite prompt is skipped and the modified-Dockerfile prompt is reached.
+	unmodifiedImageStub := func() *stubRuntime {
+		return &stubRuntime{
+			id:           "docker",
+			name:         "Docker",
+			caps:         runtime.Capabilities{SupportsCommit: true},
+			imageDigests: map[string]string{"glovebox:base": "sha256:built-v1"},
+		}
+	}
+
+	t.Run("commit-overwrite prompt explains instead of consuming the command's stdin", func(t *testing.T) {
+		resetBuildGlobals(t)
+		resetRunGlobals(t) // saves and restores chatterToStderr and promptReader too
+		chatterToStderr = true
+		gp, origDF := setupBaseProfileForBuildTest(t)
+
+		stub := overwriteStub()
+		rt = stub
+		leftover := pipeStdinForTest(t, pipedCommandInput)
+
+		stdout, stderr, err := captureRunStreams(t, func() error {
+			return buildImage(gp, gp.DockerfilePath(), "glovebox:base", origDF, "")
+		})
+
+		if !errors.Is(err, errStdinOwnedByCommand) {
+			t.Fatalf("error = %v, want the stdin-owned-by-command error", err)
+		}
+		if !strings.Contains(err.Error(), "glovebox build") {
+			t.Errorf("error = %v, want guidance to run 'glovebox build' first", err)
+		}
+		if got := leftover(); got != pipedCommandInput {
+			t.Errorf("piped stdin was consumed, leftover = %q", got)
+		}
+		if strings.Contains(stdout, "Proceed with rebuild?") || strings.Contains(stderr, "Proceed with rebuild?") {
+			t.Errorf("nothing should have been prompted, stdout:\n%s\nstderr:\n%s", stdout, stderr)
+		}
+		if stdout != "" {
+			t.Errorf("stdout = %q, want nothing while a command owns it", stdout)
+		}
+		if len(stub.buildCalls) != 0 {
+			t.Errorf("no image should be built, got %v", stub.buildCalls)
+		}
+		if got, _ := os.ReadFile(gp.DockerfilePath()); string(got) != origDF {
+			t.Error("the Dockerfile should not have been modified")
+		}
+		reloaded, err := profile.LoadGlobal()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if reloaded.GetImageDigest("docker") != "sha256:built-v1" {
+			t.Errorf("recorded digest = %q, want sha256:built-v1 (untouched)", reloaded.GetImageDigest("docker"))
+		}
+	})
+
+	t.Run("modified-Dockerfile action prompt explains instead of consuming the command's stdin", func(t *testing.T) {
+		resetBuildGlobals(t)
+		resetRunGlobals(t)
+		chatterToStderr = true
+		gp, origDF, edited := modifiedDFProfile(t)
+
+		stub := unmodifiedImageStub()
+		rt = stub
+		leftover := pipeStdinForTest(t, pipedCommandInput)
+
+		stdout, stderr, err := captureRunStreams(t, func() error {
+			return buildImage(gp, gp.DockerfilePath(), "glovebox:base", origDF, "")
+		})
+
+		if !errors.Is(err, errStdinOwnedByCommand) {
+			t.Fatalf("error = %v, want the stdin-owned-by-command error", err)
+		}
+		if !strings.Contains(err.Error(), "glovebox build") {
+			t.Errorf("error = %v, want guidance to run 'glovebox build' first", err)
+		}
+		if got := leftover(); got != pipedCommandInput {
+			t.Errorf("piped stdin was consumed, leftover = %q", got)
+		}
+		for _, promptText := range []string{"Proceed?", "[r]egenerate"} {
+			if strings.Contains(stdout, promptText) || strings.Contains(stderr, promptText) {
+				t.Errorf("nothing should have been prompted, stdout:\n%s\nstderr:\n%s", stdout, stderr)
+			}
+		}
+		if stdout != "" {
+			t.Errorf("stdout = %q, want nothing while a command owns it", stdout)
+		}
+		if len(stub.buildCalls) != 0 {
+			t.Errorf("no image should be built, got %v", stub.buildCalls)
+		}
+		if got, _ := os.ReadFile(gp.DockerfilePath()); string(got) != edited {
+			t.Error("the hand-edited Dockerfile should not have been overwritten")
+		}
+	})
+
+	t.Run("both prompts still work when no command owns stdin", func(t *testing.T) {
+		t.Run("commit-overwrite prompt still asks and aborts on a decline", func(t *testing.T) {
+			resetBuildGlobals(t)
+			resetRunGlobals(t)
+			gp, origDF := setupBaseProfileForBuildTest(t)
+
+			stub := overwriteStub()
+			rt = stub
+			promptReader = strings.NewReader("n\n")
+
+			stdout, _, err := captureRunStreams(t, func() error {
+				return buildImage(gp, gp.DockerfilePath(), "glovebox:base", origDF, "")
+			})
+			if !errors.Is(err, ErrAborted) {
+				t.Fatalf("error = %v, want ErrAborted", err)
+			}
+			if !strings.Contains(stdout, "Proceed with rebuild? [y/N]: ") {
+				t.Errorf("expected the prompt on stdout, got:\n%s", stdout)
+			}
+			if len(stub.buildCalls) != 0 {
+				t.Errorf("no image should be built, got %v", stub.buildCalls)
+			}
+		})
+
+		t.Run("modified-Dockerfile prompt still asks and keeps the edits on [k]", func(t *testing.T) {
+			resetBuildGlobals(t)
+			resetRunGlobals(t)
+			gp, origDF, edited := modifiedDFProfile(t)
+
+			stub := unmodifiedImageStub()
+			rt = stub
+			promptReader = strings.NewReader("k\n")
+
+			stdout, _, err := captureRunStreams(t, func() error {
+				return buildImage(gp, gp.DockerfilePath(), "glovebox:base", origDF, "")
+			})
+			if err != nil {
+				t.Fatalf("buildImage: %v\nstdout:\n%s", err, stdout)
+			}
+			if !strings.Contains(stdout, "Proceed? [r]egenerate / [k]eep changes / [a]bort: ") {
+				t.Errorf("expected the prompt on stdout, got:\n%s", stdout)
+			}
+			if !strings.Contains(stdout, "Keeping current Dockerfile") {
+				t.Errorf("expected the keep confirmation on stdout, got:\n%s", stdout)
+			}
+			if got, _ := os.ReadFile(gp.DockerfilePath()); string(got) != edited {
+				t.Error("the hand-edited Dockerfile should be kept")
+			}
+		})
 	})
 }
