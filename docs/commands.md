@@ -44,7 +44,7 @@ Skip the interactive wizard by combining any of these flags:
   - `standard`: `shells/zsh`, `editors/neovim`, `tools/mise`
   - `ai`: `shells/zsh`, `editors/neovim`, `tools/mise`, `ai/claude-code`
 - `--os <ubuntu|fedora|alpine>` — Choose the base OS (only valid with `--base`; defaults to `ubuntu` in non-interactive mode).
-- `--mods <mod1,mod2,...>` — Specify mods explicitly (comma-separated or repeatable). Can be combined with `--preset` to add extra mods; OS variants are resolved automatically and duplicates are removed.
+- `--mods <mod1,mod2,...>` — Specify mods explicitly (comma-separated or repeatable). When combined with `--preset`, `--mods` appends to the preset's mods (rather than replacing them); OS variants are resolved automatically and duplicates are removed.
 - `--yes` / `-y` — Accept defaults (`standard` preset on `--base` if neither `--preset` nor `--mods` is given), overwrite an existing profile without prompting, and skip the post-init menu.
 
 When any of `--preset`, `--mods`, or `--yes` is passed, `glovebox init` runs completely non-interactively (printing non-blocking hints for any `suggested_env` variables and showing next steps instead of the post-init menu).
@@ -53,7 +53,7 @@ When any of `--preset`, `--mods`, or `--yes` is passed, `glovebox init` runs com
 glovebox init --base --preset minimal                  # Ubuntu + bash + vim
 glovebox init --base --preset standard                 # Ubuntu + zsh + neovim + mise
 glovebox init --base --preset ai --os alpine           # Alpine + zsh + neovim + mise + claude-code-alpine
-glovebox init --base --preset ai --mods tmux --yes     # Combine preset + extra mods, overwrite without prompt
+glovebox init --base --preset ai --mods tmux --yes     # Appends tmux to the ai preset, overwrites without prompt
 glovebox init --base --yes                             # Default Ubuntu + standard preset, non-interactive
 ```
 
@@ -61,7 +61,7 @@ glovebox init --base --yes                             # Default Ubuntu + standa
 
 Creates a project-specific profile at `.glovebox/profile.yaml` in the current directory. Use this when a project needs tools beyond your base image.
 
-In interactive mode, mods already installed in your base profile are annotated with `(already in base)`. You can also create project profiles non-interactively with `--preset` and/or `--mods` (the OS is inherited from your base profile):
+In interactive mode, mods already installed in your base profile are annotated with `(already in base)`. You can also create project profiles non-interactively with `--preset` and/or `--mods` (the OS is inherited from your base profile; preset mods already in `~/.glovebox/profile.yaml` are automatically skipped, and `--mods` appends additional project mods):
 
 ```bash
 glovebox init --mods languages/python,tmux

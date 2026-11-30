@@ -77,11 +77,12 @@ func init() {
 }
 
 func runInit(cmd *cobra.Command, args []string) error {
-	return runInitWithReader(cmd, bufio.NewReader(promptReader))
+	return runInitWithReader(cmd, bufio.NewReader(promptReader), false)
 }
 
 // runInteractiveBaseInit runs the interactive base profile init flow using an existing reader
 // (so callers like 'glovebox run' can share a buffered reader across prompts without losing input).
+// It skips the post-init menu and next-steps message so the caller controls image building.
 func runInteractiveBaseInit(reader *bufio.Reader) error {
 	origBase := initBase
 	origPreset := initPreset
@@ -102,10 +103,10 @@ func runInteractiveBaseInit(reader *bufio.Reader) error {
 	initMods = nil
 	initYes = false
 
-	return runInitWithReader(nil, reader)
+	return runInitWithReader(nil, reader, true)
 }
 
-func runInitWithReader(cmd *cobra.Command, reader *bufio.Reader) error {
+func runInitWithReader(cmd *cobra.Command, reader *bufio.Reader, skipPostInit bool) error {
 	// Validate --os flag
 	if initOS != "" {
 		if !initBase {
@@ -120,9 +121,10 @@ func runInitWithReader(cmd *cobra.Command, reader *bufio.Reader) error {
 
 	// Resolve flag-driven mod selection up front so validation errors fail before prompting
 	var selectedMods []string
+	var skippedBaseMods []string
 	if nonInteractiveMods {
 		var err error
-		selectedMods, err = selectNonInteractiveMods()
+		selectedMods, skippedBaseMods, err = selectNonInteractiveMods()
 		if err != nil {
 			return err
 		}
@@ -202,18 +204,39 @@ func runInitWithReader(cmd *cobra.Command, reader *bufio.Reader) error {
 
 	colorGreen.Printf("✓ Profile created at %s\n", profilePath)
 
+	if len(skippedBaseMods) > 0 {
+		fmt.Printf("Note: skipped preset mods already in base profile: %s\n", strings.Join(skippedBaseMods, ", "))
+	}
+
 	if len(suggestedVars) > 0 && nonInteractiveMods {
 		colorYellow.Printf("Hint: selected mods use %s. Add to 'passthrough_env' in %s if needed.\n", strings.Join(suggestedVars, ", "), collapsePath(profilePath))
 	}
 
-	// Offer post-init options (skip interactive menu in flag-driven mode)
-	if nonInteractiveMods {
-		showNextSteps(initBase)
-	} else {
-		offerPostInitOptions(reader, profilePath, initBase)
+	// Offer post-init options (skip entirely during 'glovebox run' handoff, or skip interactive menu in flag-driven mode)
+	if !skipPostInit {
+		if nonInteractiveMods {
+			showNextSteps(initBase)
+		} else {
+			offerPostInitOptions(reader, profilePath, initBase)
+		}
 	}
 
 	return nil
+}
+
+// loadBaseModSet returns a lookup set of mod IDs (and their OS-stripped base IDs)
+// already present in the global base profile.
+func loadBaseModSet() map[string]bool {
+	globalProfile, err := profile.LoadGlobal()
+	if err != nil || globalProfile == nil {
+		return nil
+	}
+	baseModSet := make(map[string]bool, len(globalProfile.Mods)*2)
+	for _, id := range globalProfile.Mods {
+		baseModSet[id] = true
+		baseModSet[stripOSSuffix(id)] = true
+	}
+	return baseModSet
 }
 
 // resolvePresetMods returns the resolved mod IDs for a curated preset name.
@@ -248,7 +271,9 @@ func resolvePresetMods(preset, selectedOS string, isBase bool) ([]string, error)
 }
 
 // selectNonInteractiveMods resolves selected mods from --preset, --os, --mods, and --yes flags.
-func selectNonInteractiveMods() ([]string, error) {
+// For project profiles (!initBase), preset mods already present in the global base profile are
+// filtered out and returned in skippedBaseMods so the caller can inform the user.
+func selectNonInteractiveMods() ([]string, []string, error) {
 	var selectedOS string
 	if initBase {
 		selectedOS = initOS
@@ -273,26 +298,38 @@ func selectNonInteractiveMods() ([]string, error) {
 		var err error
 		selectedOS, err = getBaseOS()
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 
 	var selectedMods []string
+	var skippedBaseMods []string
 	if initPreset != "" {
-		var err error
-		selectedMods, err = resolvePresetMods(initPreset, selectedOS, initBase)
+		presetMods, err := resolvePresetMods(initPreset, selectedOS, initBase)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
+		}
+		if !initBase {
+			baseModSet := loadBaseModSet()
+			for _, id := range presetMods {
+				if baseModSet[id] || baseModSet[stripOSSuffix(id)] {
+					skippedBaseMods = append(skippedBaseMods, id)
+					continue
+				}
+				selectedMods = append(selectedMods, id)
+			}
+		} else {
+			selectedMods = presetMods
 		}
 	} else if len(initMods) == 0 && initYes {
 		if initBase {
 			var err error
 			selectedMods, err = resolvePresetMods("standard", selectedOS, true)
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 		} else {
-			return nil, fmt.Errorf("--yes on a project profile requires --preset or --mods")
+			return nil, nil, fmt.Errorf("--yes on a project profile requires --preset or --mods")
 		}
 	} else if initBase {
 		selectedMods = []string{"os/" + selectedOS}
@@ -311,15 +348,15 @@ func selectNonInteractiveMods() ([]string, error) {
 
 		resolvedID, m, err := resolveModID(rawMod, selectedOS)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if err := checkModOSCompatibility(m, selectedOS); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 
 		if m.Category == "os" {
 			if !initBase {
-				return nil, fmt.Errorf("project profiles cannot include OS mod %q (OS is inherited from base)", resolvedID)
+				return nil, nil, fmt.Errorf("project profiles cannot include OS mod %q (OS is inherited from base)", resolvedID)
 			}
 			oldOSMod := "os/" + selectedOS
 			if len(selectedMods) > 0 && selectedMods[0] == oldOSMod {
@@ -340,7 +377,11 @@ func selectNonInteractiveMods() ([]string, error) {
 		}
 	}
 
-	return selectedMods, nil
+	if len(selectedMods) == 0 && len(skippedBaseMods) > 0 {
+		return nil, nil, fmt.Errorf("all mods in preset %q are already in your base profile (%s); specify --mods to add project-specific mods", initPreset, strings.Join(skippedBaseMods, ", "))
+	}
+
+	return selectedMods, skippedBaseMods, nil
 }
 
 // collectSuggestedEnv gathers deduplicated suggested_env variables from selectedMods.
@@ -538,13 +579,7 @@ func interactiveModSelection(reader *bufio.Reader, isBase bool) ([]string, error
 			return nil, fmt.Errorf("could not determine OS from base profile: %w\nRun 'glovebox init --base' first to create a base profile", err)
 		}
 		// Load base profile mods so we can annotate mods already included in glovebox:base
-		if globalProfile, _ := profile.LoadGlobal(); globalProfile != nil {
-			baseModSet = make(map[string]bool, len(globalProfile.Mods)*2)
-			for _, id := range globalProfile.Mods {
-				baseModSet[id] = true
-				baseModSet[stripOSSuffix(id)] = true
-			}
-		}
+		baseModSet = loadBaseModSet()
 		// Project profiles don't include the OS mod - they inherit from base
 		selected = []string{}
 	}
