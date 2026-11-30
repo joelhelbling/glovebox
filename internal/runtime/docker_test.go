@@ -1,6 +1,7 @@
 package runtime
 
 import (
+	"errors"
 	"strings"
 	"testing"
 )
@@ -16,20 +17,175 @@ func TestDockerRuntime_IDAndName(t *testing.T) {
 }
 
 func TestDockerRuntime_notFoundHelpers(t *testing.T) {
-	if !isDockerImageNotFound("Error response from daemon: No such image: glovebox:base") {
-		t.Error("expected No such image to be recognized")
+	t.Run("image helper", func(t *testing.T) {
+		for _, msg := range []string{dockerImageMissingMsg, dockerObjectMissingMsg} {
+			if !isDockerImageNotFound(msg) {
+				t.Errorf("expected %q to be recognized as a missing image", msg)
+			}
+		}
+		if isDockerImageNotFound("Cannot connect to the Docker daemon") {
+			t.Error("daemon error should not be treated as image not found")
+		}
+		if isDockerImageNotFound(dockerContainerMissingMsg) {
+			t.Error("container missing message should not be treated as image not found")
+		}
+		for _, msg := range unrelatedNotFoundMsgs {
+			if isDockerImageNotFound(msg) {
+				t.Errorf("unrelated %q should not be treated as image not found", msg)
+			}
+		}
+	})
+
+	t.Run("container helper", func(t *testing.T) {
+		for _, msg := range []string{dockerContainerMissingMsg, dockerObjectMissingMsg} {
+			if !isDockerContainerNotFound(msg) {
+				t.Errorf("expected %q to be recognized as a missing container", msg)
+			}
+		}
+		if isDockerContainerNotFound("Cannot connect to the Docker daemon") {
+			t.Error("daemon error should not be treated as container not found")
+		}
+		if isDockerContainerNotFound(dockerImageMissingMsg) {
+			t.Error("image missing message should not be treated as container not found")
+		}
+		for _, msg := range unrelatedNotFoundMsgs {
+			if isDockerContainerNotFound(msg) {
+				t.Errorf("unrelated %q should not be treated as container not found", msg)
+			}
+		}
+	})
+}
+
+// TestDockerRuntime_GetImageDigest_notFoundMatching exercises the classifier through the CLI
+// boundary: only a missing-image message may become ErrImageNotFound (which callers act on by
+// building), every other failure must surface as an error.
+func TestDockerRuntime_GetImageDigest_notFoundMatching(t *testing.T) {
+	t.Run("real daemon not found message maps to ErrImageNotFound", func(t *testing.T) {
+		withFakeCLI(t, "docker", "", dockerImageMissingMsg, 1)
+		got, err := NewDocker(Stdio{}).GetImageDigest("glovebox:base")
+		if !errors.Is(err, ErrImageNotFound) {
+			t.Errorf("expected ErrImageNotFound, got %v", err)
+		}
+		if got != "" {
+			t.Errorf("expected empty digest, got %q", got)
+		}
+	})
+
+	t.Run("no such object message maps to ErrImageNotFound", func(t *testing.T) {
+		withFakeCLI(t, "docker", "", dockerObjectMissingMsg, 1)
+		if _, err := NewDocker(Stdio{}).GetImageDigest("glovebox:base"); !errors.Is(err, ErrImageNotFound) {
+			t.Errorf("expected ErrImageNotFound, got %v", err)
+		}
+	})
+
+	t.Run("message on stdout maps to ErrImageNotFound", func(t *testing.T) {
+		withFakeCLI(t, "docker", dockerImageMissingMsg, "", 1)
+		if _, err := NewDocker(Stdio{}).GetImageDigest("glovebox:base"); !errors.Is(err, ErrImageNotFound) {
+			t.Errorf("expected ErrImageNotFound, got %v", err)
+		}
+	})
+
+	t.Run("missing docker CLI is an error, not a missing image", func(t *testing.T) {
+		withoutCLI(t)
+		_, err := NewDocker(Stdio{}).GetImageDigest("glovebox:base")
+		if err == nil {
+			t.Fatal("expected an error, got nil")
+		}
+		if errors.Is(err, ErrImageNotFound) {
+			t.Errorf("a missing CLI must not report ErrImageNotFound: %v", err)
+		}
+	})
+
+	for _, msg := range append(append([]string{}, unrelatedNotFoundMsgs...), dockerContainerMissingMsg) {
+		t.Run("unrelated failure is returned as an error: "+msg, func(t *testing.T) {
+			withFakeCLI(t, "docker", "", msg, 1)
+			_, err := NewDocker(Stdio{}).GetImageDigest("glovebox:base")
+			if err == nil {
+				t.Fatal("expected an error, got nil")
+			}
+			if errors.Is(err, ErrImageNotFound) {
+				t.Errorf("must not report ErrImageNotFound for %q", msg)
+			}
+			if !strings.Contains(err.Error(), msg) {
+				t.Errorf("expected daemon message in error, got %v", err)
+			}
+		})
 	}
-	if isDockerImageNotFound("Cannot connect to the Docker daemon") {
-		t.Error("daemon error should not be treated as image not found")
-	}
-	if !isDockerContainerNotFound("Error response from daemon: No such container: foo") {
-		t.Error("expected No such container to be recognized")
-	}
-	if !isDockerContainerNotFound("Error: No such object: foo") {
-		t.Error("expected No such object to be recognized")
-	}
-	if isDockerContainerNotFound("Cannot connect to the Docker daemon") {
-		t.Error("daemon error should not be treated as container not found")
+}
+
+// TestDockerRuntime_InspectContainer_notFoundMatching exercises the container classifier
+// through the CLI boundary: only a container-not-found message may report Exists:false with no
+// error (callers then create the container); any other failure must be returned.
+func TestDockerRuntime_InspectContainer_notFoundMatching(t *testing.T) {
+	t.Run("real daemon not found message reports missing container", func(t *testing.T) {
+		withFakeCLI(t, "docker", "", dockerContainerMissingMsg, 1)
+		st, err := NewDocker(Stdio{}).InspectContainer("glovebox-nope-000")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if st == nil || st.Exists {
+			t.Errorf("expected Exists=false, got %+v", st)
+		}
+	})
+
+	t.Run("no such object message reports missing container", func(t *testing.T) {
+		withFakeCLI(t, "docker", "", dockerObjectMissingMsg, 1)
+		st, err := NewDocker(Stdio{}).InspectContainer("glovebox-nope-000")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if st == nil || st.Exists {
+			t.Errorf("expected Exists=false, got %+v", st)
+		}
+	})
+
+	t.Run("message on stdout reports missing container", func(t *testing.T) {
+		withFakeCLI(t, "docker", dockerContainerMissingMsg, "", 1)
+		st, err := NewDocker(Stdio{}).InspectContainer("glovebox-nope-000")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if st == nil || st.Exists {
+			t.Errorf("expected Exists=false, got %+v", st)
+		}
+	})
+
+	t.Run("exit 0 with empty array reports missing container", func(t *testing.T) {
+		withFakeCLI(t, "docker", "[]", "", 0)
+		st, err := NewDocker(Stdio{}).InspectContainer("glovebox-nope-000")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if st == nil || st.Exists {
+			t.Errorf("expected Exists=false, got %+v", st)
+		}
+	})
+
+	t.Run("missing docker CLI is an error, not a missing container", func(t *testing.T) {
+		withoutCLI(t)
+		st, err := NewDocker(Stdio{}).InspectContainer("glovebox-nope-000")
+		if err == nil {
+			t.Fatalf("expected an error, got nil (state=%+v)", st)
+		}
+		if st != nil {
+			t.Errorf("expected no container state, got %+v", st)
+		}
+	})
+
+	for _, msg := range append(append([]string{}, unrelatedNotFoundMsgs...), dockerImageMissingMsg) {
+		t.Run("unrelated failure is returned as an error: "+msg, func(t *testing.T) {
+			withFakeCLI(t, "docker", "", msg, 1)
+			st, err := NewDocker(Stdio{}).InspectContainer("glovebox-nope-000")
+			if err == nil {
+				t.Fatalf("expected an error, got nil (state=%+v)", st)
+			}
+			if st != nil {
+				t.Errorf("expected no container state for a failed inspect, got %+v", st)
+			}
+			if !strings.Contains(err.Error(), msg) {
+				t.Errorf("expected daemon message in error, got %v", err)
+			}
+		})
 	}
 }
 
