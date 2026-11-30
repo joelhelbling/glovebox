@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -17,6 +18,7 @@ import (
 	"github.com/joelhelbling/glovebox/internal/generator"
 	"github.com/joelhelbling/glovebox/internal/profile"
 	"github.com/joelhelbling/glovebox/internal/runtime"
+	"github.com/joelhelbling/glovebox/internal/ui"
 	"github.com/spf13/cobra"
 )
 
@@ -470,17 +472,20 @@ func resetRunGlobals(t *testing.T) {
 	origFresh := runFresh
 	origRM := runRM
 	origYes := runYes
+	origEnv := runEnv
 	origRT := rt
 	origReader := promptReader
 	origChatter := chatterToStderr
 	runFresh = false
 	runRM = false
 	runYes = false
+	runEnv = nil
 	chatterToStderr = false
 	t.Cleanup(func() {
 		runFresh = origFresh
 		runRM = origRM
 		runYes = origYes
+		runEnv = origEnv
 		rt = origRT
 		promptReader = origReader
 		chatterToStderr = origChatter
@@ -2109,6 +2114,349 @@ func TestRunCommandModeBlocksBuildConfirmations(t *testing.T) {
 		}
 		if got, _ := os.ReadFile(pp.DockerfilePath()); string(got) != edited {
 			t.Error("the hand-edited Dockerfile should not have been regenerated")
+		}
+	})
+}
+
+func TestRunEnvFilesAndCLIOverrides(t *testing.T) {
+	t.Run("precedence, project scoping, label stamping, and non-exported env file keys", func(t *testing.T) {
+		resetRunGlobals(t)
+		dirA := setupProjectDirForRunTest(t)
+		dirB := filepath.Join(t.TempDir(), "other-proj")
+		if err := os.MkdirAll(dirB, 0755); err != nil {
+			t.Fatal(err)
+		}
+
+		// Host env has MY_API_TOKEN (in passthrough_env) and SHARED_KEY (in passthrough_env)
+		gp, err := profile.LoadGlobal()
+		if err != nil {
+			t.Fatal(err)
+		}
+		gp.PassthroughEnv = []string{"MY_API_TOKEN", "SHARED_KEY"}
+		if err := gp.Save(); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("MY_API_TOKEN", "host-only-secret-111")
+		t.Setenv("SHARED_KEY", "host-shared-secret-222")
+		// Ensure GLOBAL_ONLY and PROJ_ONLY are NOT exported in host shell
+		t.Setenv("GLOBAL_ONLY", "")
+		t.Setenv("PROJ_ONLY", "")
+
+		// ~/.glovebox/env
+		homeDir := os.Getenv("HOME")
+		globalEnv := filepath.Join(homeDir, ".glovebox", "env")
+		if err := os.WriteFile(globalEnv, []byte(
+			"GLOBAL_ONLY=global-secret-333\nSHARED_KEY=global-shared-444\nCLI_TARGET=global-cli-555\n",
+		), 0600); err != nil {
+			t.Fatal(err)
+		}
+
+		// <dirA>/.glovebox/env
+		projAEnv := filepath.Join(dirA, ".glovebox", "env")
+		if err := os.MkdirAll(filepath.Dir(projAEnv), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(projAEnv, []byte(
+			"PROJ_ONLY=projA-secret-666\nSHARED_KEY=projA-shared-777\nCLI_TARGET=projA-cli-888\n",
+		), 0600); err != nil {
+			t.Fatal(err)
+		}
+
+		stub := newCommandStubForRunTest(dirA, &runtime.ContainerState{Exists: false})
+		rt = stub
+
+		// Test repeatable -e including comma and '=' in value
+		stdout, stderr, err := captureRunStreams(t, func() error {
+			return executeRunArgs(t, "-e", "CLI_TARGET=cli,with=special-999", "-e", "ONE_OFF=oneoff-secret-000", dirA)
+		})
+		if err != nil {
+			t.Fatalf("executeRunArgs() error: %v", err)
+		}
+		if len(stub.runCalls) != 1 {
+			t.Fatalf("expected 1 RunInteractive call, got %d", len(stub.runCalls))
+		}
+
+		cfg := stub.runCalls[0]
+		wantEnv := map[string]string{
+			"CLI_TARGET":   "cli,with=special-999",
+			"GLOBAL_ONLY":  "global-secret-333",
+			"MY_API_TOKEN": "host-only-secret-111",
+			"ONE_OFF":      "oneoff-secret-000",
+			"PROJ_ONLY":    "projA-secret-666",
+			"SHARED_KEY":   "projA-shared-777",
+		}
+		for k, want := range wantEnv {
+			if got := cfg.Env[k]; got != want {
+				t.Errorf("cfg.Env[%q] = %q, want %q", k, got, want)
+			}
+		}
+
+		// Label records all injected names from all sources (by name only, never values)
+		wantLabel := "CLI_TARGET,GLOBAL_ONLY,MY_API_TOKEN,ONE_OFF,PROJ_ONLY,SHARED_KEY"
+		if got := cfg.Labels[runtime.PassthroughEnvLabel]; got != wantLabel {
+			t.Errorf("label = %q, want %q", got, wantLabel)
+		}
+
+		// Banner shows variable names + sources, NEVER any secret value
+		combined := stdout + "\n" + stderr
+		for _, secret := range []string{
+			"host-only-secret-111", "host-shared-secret-222",
+			"global-secret-333", "global-shared-444", "global-cli-555",
+			"projA-secret-666", "projA-shared-777", "projA-cli-888",
+			"cli,with=special-999", "oneoff-secret-000",
+		} {
+			if strings.Contains(combined, secret) {
+				t.Errorf("output leaked secret %q:\nstdout=%s\nstderr=%s", secret, stdout, stderr)
+			}
+			if strings.Contains(cfg.Labels[runtime.PassthroughEnvLabel], secret) {
+				t.Errorf("label leaked secret %q", secret)
+			}
+		}
+		if !strings.Contains(stdout, "PROJ_ONLY (project file)") ||
+			!strings.Contains(stdout, "GLOBAL_ONLY (global file)") ||
+			!strings.Contains(stdout, "MY_API_TOKEN (host)") ||
+			!strings.Contains(stdout, "CLI_TARGET (-e flag)") {
+			t.Errorf("expected banner to list names and sources, got:\n%s", stdout)
+		}
+
+		// Project B gets global env file, NOT Project A's env file
+		stubB := newCommandStubForRunTest(dirB, &runtime.ContainerState{Exists: false})
+		rt = stubB
+		if err := executeRunArgs(t, dirB); err != nil {
+			t.Fatalf("executeRunArgs(dirB) error: %v", err)
+		}
+		cfgB := stubB.runCalls[0]
+		if _, ok := cfgB.Env["PROJ_ONLY"]; ok {
+			t.Error("dirA project secret leaked into dirB")
+		}
+		if cfgB.Env["GLOBAL_ONLY"] != "global-secret-333" || cfgB.Env["SHARED_KEY"] != "global-shared-444" {
+			t.Errorf("dirB env = %v, expected global values", cfgB.Env)
+		}
+	})
+
+	t.Run("command mode applies -e and env files via CreateDetached and sends warnings to stderr only", func(t *testing.T) {
+		resetRunGlobals(t)
+		dir := setupProjectDirForRunTest(t)
+
+		// Turn project dir into a git repo with an unignored .glovebox/env and loose perms
+		if out, err := exec.Command("git", "init", "-q", dir).CombinedOutput(); err != nil {
+			t.Fatalf("git init failed: %v (%s)", err, string(out))
+		}
+		projEnv := filepath.Join(dir, ".glovebox", "env")
+		if err := os.MkdirAll(filepath.Dir(projEnv), 0755); err != nil {
+			t.Fatal(err)
+		}
+		projSecret := "CMD_MODE_PROJ_SECRET_XYZ"
+		cliSecret := "CMD_MODE_CLI_SECRET_ABC"
+		if err := os.WriteFile(projEnv, []byte("PROJ_KEY="+projSecret+"\nOVERRIDE_KEY="+projSecret+"\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+
+		stub := newCommandStubForRunTest(dir, &runtime.ContainerState{Exists: false})
+		rt = stub
+
+		stdout, stderr, err := captureRunStreams(t, func() error {
+			return executeRunArgs(t, "-e", "OVERRIDE_KEY="+cliSecret, dir, "--", "env")
+		})
+		if err != nil {
+			t.Fatalf("executeRunArgs() error: %v", err)
+		}
+
+		if stdout != "" {
+			t.Errorf("command mode must not write glovebox chatter or warnings to stdout, got:\n%s", stdout)
+		}
+		if !strings.Contains(stderr, "chmod 600") {
+			t.Errorf("expected permission warning on stderr, got:\n%s", stderr)
+		}
+		if !strings.Contains(stderr, "not ignored by git") {
+			t.Errorf("expected git not-ignored warning on stderr, got:\n%s", stderr)
+		}
+		if strings.Contains(stderr, projSecret) || strings.Contains(stderr, cliSecret) {
+			t.Errorf("stderr leaked secret value:\n%s", stderr)
+		}
+
+		if len(stub.created) != 1 {
+			t.Fatalf("expected 1 CreateDetached call, got %d", len(stub.created))
+		}
+		cfg := stub.created[0]
+		if cfg.Env["PROJ_KEY"] != projSecret || cfg.Env["OVERRIDE_KEY"] != cliSecret {
+			t.Errorf("CreateDetached env mismatch: %+v", cfg.Env)
+		}
+		if cfg.Labels[runtime.PassthroughEnvLabel] != "OVERRIDE_KEY,PROJ_KEY" {
+			t.Errorf("CreateDetached label = %q, want OVERRIDE_KEY,PROJ_KEY", cfg.Labels[runtime.PassthroughEnvLabel])
+		}
+
+		// Also verify Apple Containers fallback (CreateDetached returns ErrNotSupported -> RunInteractive gets env+label)
+		resetRunGlobals(t)
+		appleStub := newCommandStubForRunTest(dir, &runtime.ContainerState{Exists: false})
+		appleStub.id = "apple"
+		appleStub.name = "Apple Containers"
+		appleStub.createErr = runtime.ErrNotSupported
+		rt = appleStub
+
+		if err := executeRunArgs(t, "-e", "OVERRIDE_KEY="+cliSecret, dir, "--", "env"); err != nil {
+			t.Fatalf("Apple command mode executeRunArgs() error: %v", err)
+		}
+		if len(appleStub.runCalls) != 1 {
+			t.Fatalf("expected 1 RunInteractive fallback call on Apple Containers, got %d", len(appleStub.runCalls))
+		}
+		appleCfg := appleStub.runCalls[0]
+		if appleCfg.Env["PROJ_KEY"] != projSecret || appleCfg.Env["OVERRIDE_KEY"] != cliSecret {
+			t.Errorf("Apple fallback env mismatch: %+v", appleCfg.Env)
+		}
+		if appleCfg.Labels[runtime.PassthroughEnvLabel] != "OVERRIDE_KEY,PROJ_KEY" {
+			t.Errorf("Apple fallback label = %q, want OVERRIDE_KEY,PROJ_KEY", appleCfg.Labels[runtime.PassthroughEnvLabel])
+		}
+	})
+
+	t.Run("-e on existing container reports --fresh required in both interactive and command mode without leaking values", func(t *testing.T) {
+		secretVal := "EXISTING_CONTAINER_SECRET_777"
+
+		// Interactive mode
+		resetRunGlobals(t)
+		dir := setupProjectDirForRunTest(t)
+		stub := newCommandStubForRunTest(dir, &runtime.ContainerState{Exists: true, Running: false, ImageDigest: "sha256:base"})
+		rt = stub
+
+		stdout, stderr, err := captureRunStreams(t, func() error {
+			return executeRunArgs(t, "-e", "API_KEY="+secretVal, dir)
+		})
+		if err == nil {
+			t.Fatal("expected error when using -e on an existing container")
+		}
+		if !strings.Contains(err.Error(), "--fresh") || !strings.Contains(err.Error(), "API_KEY") {
+			t.Errorf("expected error mentioning --fresh and API_KEY, got: %v", err)
+		}
+		if strings.Contains(err.Error(), secretVal) || strings.Contains(stdout, secretVal) || strings.Contains(stderr, secretVal) {
+			t.Errorf("existing-container -e error leaked secret value: err=%v stdout=%q stderr=%q", err, stdout, stderr)
+		}
+		if len(stub.startCalls) != 0 || len(stub.attachCalls) != 0 || len(stub.runCalls) != 0 {
+			t.Errorf("must not start/attach/run existing container when -e is rejected")
+		}
+
+		// Command mode
+		resetRunGlobals(t)
+		stubCmd := newCommandStubForRunTest(dir, &runtime.ContainerState{Exists: true, Running: false, ImageDigest: "sha256:base"})
+		rt = stubCmd
+
+		stdout, stderr, err = captureRunStreams(t, func() error {
+			return executeRunArgs(t, "-e", "API_KEY="+secretVal, dir, "--", "echo", "hi")
+		})
+		if err == nil {
+			t.Fatal("expected error when using -e on an existing container in command mode")
+		}
+		if !strings.Contains(err.Error(), "--fresh") || !strings.Contains(err.Error(), "API_KEY") {
+			t.Errorf("command mode: expected error mentioning --fresh and API_KEY, got: %v", err)
+		}
+		if stdout != "" {
+			t.Errorf("command mode: expected empty stdout on -e error, got %q", stdout)
+		}
+		if strings.Contains(err.Error(), secretVal) || strings.Contains(stderr, secretVal) {
+			t.Errorf("command mode: error/stderr leaked secret value: err=%v stderr=%q", err, stderr)
+		}
+		if len(stubCmd.execArgvs) != 0 {
+			t.Errorf("command mode: must not exec command when -e is rejected on existing container")
+		}
+
+		// With --fresh -y (command mode): succeeds and applies -e
+		resetRunGlobals(t)
+		stubFresh := newCommandStubForRunTest(dir, &runtime.ContainerState{Exists: true, Running: false, ImageDigest: "sha256:base"})
+		rt = stubFresh
+		if err := executeRunArgs(t, "--fresh", "-y", "-e", "API_KEY="+secretVal, dir, "--", "echo", "hi"); err != nil {
+			t.Fatalf("--fresh -y -e command mode failed: %v", err)
+		}
+		if len(stubFresh.created) != 1 || stubFresh.created[0].Env["API_KEY"] != secretVal {
+			t.Errorf("expected --fresh to recreate container with API_KEY applied, created=%+v", stubFresh.created)
+		}
+
+		// With --rm: succeeds even when a persistent container exists
+		resetRunGlobals(t)
+		stubRM := newCommandStubForRunTest(dir, &runtime.ContainerState{Exists: true, Running: false, ImageDigest: "sha256:base"})
+		rt = stubRM
+		if err := executeRunArgs(t, "--rm", "-e", "API_KEY="+secretVal, dir, "--", "echo", "hi"); err != nil {
+			t.Fatalf("--rm -e command mode failed: %v", err)
+		}
+		if len(stubRM.runCalls) != 1 || stubRM.runCalls[0].Env["API_KEY"] != secretVal {
+			t.Errorf("expected --rm to create ephemeral container with API_KEY applied, runCalls=%+v", stubRM.runCalls)
+		}
+	})
+
+	t.Run("no output across run, status, and errors ever contains secret values", func(t *testing.T) {
+		resetRunGlobals(t)
+		dir := setupProjectDirForRunTest(t)
+
+		secrets := []string{
+			"SECRET_VAL_GLOBAL_ALPHA_901",
+			"SECRET_VAL_PROJECT_BETA_902",
+			"SECRET_VAL_HOST_GAMMA_903",
+			"SECRET_VAL_FLAG_DELTA_904",
+			"SECRET_VAL_OLD_CONTAINER_905",
+		}
+
+		t.Setenv("MY_API_TOKEN", secrets[2])
+		homeDir := os.Getenv("HOME")
+		if err := os.WriteFile(filepath.Join(homeDir, ".glovebox", "env"), []byte("G_KEY="+secrets[0]+"\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := exec.Command("git", "init", "-q", dir).CombinedOutput(); err != nil {
+			t.Fatalf("git init failed: %v (%s)", err, string(out))
+		}
+		projEnv := filepath.Join(dir, ".glovebox", "env")
+		if err := os.MkdirAll(filepath.Dir(projEnv), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(projEnv, []byte("P_KEY="+secrets[1]+"\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+
+		// Existing container with env drift (G_KEY changed, P_KEY added)
+		cName := docker.ContainerName(dir)
+		stub := newCommandStubForRunTest(dir, &runtime.ContainerState{
+			Exists:      true,
+			Running:     false,
+			ImageDigest: "sha256:base",
+			Env:         map[string]string{"G_KEY": secrets[4]},
+			Labels:      map[string]string{runtime.PassthroughEnvLabel: "G_KEY"},
+		})
+		rt = stub
+
+		// 1. run on existing container (banner + drift warnings + permission + git warnings)
+		stdout, stderr, err := captureRunStreams(t, func() error {
+			return executeRunArgs(t, dir)
+		})
+		if err != nil {
+			t.Fatalf("run error: %v", err)
+		}
+
+		// 2. status rendering
+		sec := buildContainerSection(dir, nil)
+		statusRendered := ui.NewStatus().Render([]ui.StatusSection{sec})
+
+		// 3. invalid -e flag error
+		_, _, badFlagErr := captureRunStreams(t, func() error {
+			return executeRunArgs(t, "-e", "1BAD="+secrets[3], dir)
+		})
+		if badFlagErr == nil {
+			t.Fatal("expected error for invalid -e variable name")
+		}
+
+		// 4. --rm run with -e override
+		rmStdout, rmStderr, rmErr := captureRunStreams(t, func() error {
+			return executeRunArgs(t, "--rm", "-e", "CLI_KEY="+secrets[3], dir)
+		})
+		if rmErr != nil {
+			t.Fatalf("--rm run error: %v", rmErr)
+		}
+
+		allOutputs := strings.Join([]string{
+			stdout, stderr, statusRendered, badFlagErr.Error(), rmStdout, rmStderr,
+			stub.containerStates[cName].Labels[runtime.PassthroughEnvLabel],
+		}, "\n---SECTION---\n")
+
+		for _, s := range secrets {
+			if strings.Contains(allOutputs, s) {
+				t.Errorf("command output leaked secret %q!\n%s", s, allOutputs)
+			}
 		}
 	})
 }

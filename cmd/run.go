@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/joelhelbling/glovebox/internal/docker"
+	"github.com/joelhelbling/glovebox/internal/envfile"
 	"github.com/joelhelbling/glovebox/internal/profile"
 	"github.com/joelhelbling/glovebox/internal/runtime"
 	"github.com/joelhelbling/glovebox/internal/ui"
@@ -20,6 +21,7 @@ var (
 	runFresh bool
 	runRM    bool
 	runYes   bool
+	runEnv   []string
 
 	// exitFunc is how a one-shot command's exit status becomes glovebox's own. Tests replace it.
 	exitFunc = os.Exit
@@ -112,6 +114,9 @@ Use --fresh to recreate the project's persistent container from the current
 image (pass -y/--yes to skip confirmation prompts).
 Use --rm to launch an ephemeral container that is removed on exit without
 touching the project's persistent container.
+Use -e NAME=VALUE (repeatable) to inject or override an environment variable
+on a new container (takes precedence over .glovebox/env, ~/.glovebox/env, and
+passthrough_env).
 
 Everything after -- is a command to run inside the container instead of opening
 an interactive shell, for example:
@@ -154,6 +159,7 @@ func bindRunFlags() {
 	runCmd.Flags().BoolVar(&runFresh, "fresh", false, "Recreate the project's persistent container from the current image")
 	runCmd.Flags().BoolVar(&runRM, "rm", false, "Run an ephemeral container that is automatically removed on exit")
 	runCmd.Flags().BoolVarP(&runYes, "yes", "y", false, "Skip confirmation prompts (e.g., when using --fresh)")
+	runCmd.Flags().StringArrayVarP(&runEnv, "env", "e", nil, "Set or override an environment variable (NAME=VALUE, repeatable; applies to new containers)")
 }
 
 func runRun(cmd *cobra.Command, args []string) error {
@@ -176,6 +182,18 @@ func runRun(cmd *cobra.Command, args []string) error {
 			cmd.SilenceUsage = true
 		}
 		return splitErr
+	}
+
+	var cliOverrides []envfile.Entry
+	for _, raw := range runEnv {
+		entry, err := envfile.ParseFlag(raw)
+		if err != nil {
+			if cmd != nil {
+				cmd.SilenceUsage = true
+			}
+			return err
+		}
+		cliOverrides = append(cliOverrides, entry)
 	}
 
 	if err := ensureRuntime(); err != nil {
@@ -206,6 +224,14 @@ func runRun(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
+	envRes, err := resolveRunEnv(absPath, cliOverrides)
+	if err != nil {
+		if cmd != nil {
+			cmd.SilenceUsage = true
+		}
+		return err
+	}
+
 	dirName := filepath.Base(absPath)
 	// Mount workspace at /<dirName> so the prompt shows the project name
 	workspacePath := "/" + dirName
@@ -216,7 +242,6 @@ func runRun(cmd *cobra.Command, args []string) error {
 	// Ephemeral mode (--rm): distinct container name, never touches persistent container
 	if runRM {
 		containerName := docker.EphemeralContainerName(absPath, os.Getpid())
-		passthroughVars := collectHostPassthroughVars(absPath)
 
 		banner := ui.NewBanner()
 		chatterBlock(banner.Render(ui.BannerInfo{
@@ -226,14 +251,15 @@ func runRun(cmd *cobra.Command, args []string) error {
 			Image:           imageName,
 			Container:       containerName,
 			ContainerStatus: "ephemeral",
-			PassthroughEnv:  passthroughVars,
+			PassthroughEnv:  envRes.BannerEntries(),
 		}))
 
 		printProfileDriftWarnings(absPath)
+		printEnvWarnings(envRes)
 
 		// Ephemeral containers are removed by the runtime, so there is no container left to
 		// summarize afterwards - just mirror the command's exit status.
-		return reportCommandStatus(rt.RunInteractive(buildRunConfig(containerName, imageName, absPath, workspacePath, true, command)), nil)
+		return reportCommandStatus(rt.RunInteractive(buildRunConfig(containerName, imageName, absPath, workspacePath, true, command, envRes)), nil)
 	}
 
 	// Persistent mode
@@ -274,6 +300,19 @@ func runRun(cmd *cobra.Command, args []string) error {
 		state = &runtime.ContainerState{Exists: false}
 	}
 
+	// Container environment is fixed at creation; do not silently ignore -e on an existing container.
+	if len(cliOverrides) > 0 && state.Exists {
+		names := uniqueOverrideNames(cliOverrides)
+		if cmd != nil {
+			cmd.SilenceUsage = true
+		}
+		return fmt.Errorf(
+			`cannot apply -e (%s) to existing container %s: container environment is set at creation. Run "glovebox run --fresh" or "glovebox reset" to recreate it (or use --rm for a one-off container)`,
+			strings.Join(names, ", "),
+			containerName,
+		)
+	}
+
 	// Determine container status for banner
 	var containerStatus string
 	if state.Running {
@@ -284,10 +323,10 @@ func runRun(cmd *cobra.Command, args []string) error {
 		containerStatus = "new"
 	}
 
-	// Get passthrough env vars for banner (only relevant for new containers)
-	var passthroughVars []string
+	// Show injected env vars (name and source only) in banner when creating a new container
+	var bannerEnv []string
 	if !state.Exists {
-		passthroughVars = collectHostPassthroughVars(absPath)
+		bannerEnv = envRes.BannerEntries()
 	}
 
 	// Display the banner
@@ -299,11 +338,12 @@ func runRun(cmd *cobra.Command, args []string) error {
 		Image:           imageName,
 		Container:       containerName,
 		ContainerStatus: containerStatus,
-		PassthroughEnv:  passthroughVars,
+		PassthroughEnv:  bannerEnv,
 	}))
 
-	// Print non-blocking profile drift warnings
+	// Print non-blocking profile drift and env-file safety warnings
 	printProfileDriftWarnings(absPath)
+	printEnvWarnings(envRes)
 
 	// Print stale container warnings for existing containers (not freshly recreated)
 	if state.Exists && !runFresh {
@@ -325,7 +365,7 @@ func runRun(cmd *cobra.Command, args []string) error {
 
 	// One-shot command mode: run the command in the container instead of attaching a shell.
 	if len(command) > 0 {
-		return runCommandInContainer(containerName, imageName, absPath, workspacePath, state, command)
+		return runCommandInContainer(containerName, imageName, absPath, workspacePath, state, command, envRes)
 	}
 
 	if state.Running {
@@ -341,7 +381,7 @@ func runRun(cmd *cobra.Command, args []string) error {
 		}
 	} else {
 		// Create new persistent container
-		if err := createAndStartContainerWithEnv(containerName, imageName, absPath, workspacePath, false); err != nil {
+		if err := createAndStartContainerWithEnv(containerName, imageName, absPath, workspacePath, false, envRes); err != nil {
 			return err
 		}
 	}
@@ -350,19 +390,42 @@ func runRun(cmd *cobra.Command, args []string) error {
 	return handlePostExit(containerName, imageName, workspacePath)
 }
 
-func collectHostPassthroughVars(absPath string) []string {
+func resolveRunEnv(absPath string, cliOverrides []envfile.Entry) (*envfile.Resolution, error) {
 	passthroughEnv, err := profile.EffectivePassthroughEnv(absPath)
 	if err != nil {
 		chatterf("Warning: could not load passthrough env: %v\n", err)
-		return nil
+		passthroughEnv = nil
 	}
-	var vars []string
-	for _, env := range passthroughEnv {
-		if os.Getenv(env) != "" {
-			vars = append(vars, env)
+	return envfile.Resolve(envfile.ResolveOptions{
+		ProjectDir:       absPath,
+		PassthroughNames: passthroughEnv,
+		CLIOverrides:     cliOverrides,
+		CheckWarnings:    true,
+		DisplayPath:      collapsePath,
+	})
+}
+
+func uniqueOverrideNames(overrides []envfile.Entry) []string {
+	seen := make(map[string]bool, len(overrides))
+	names := make([]string, 0, len(overrides))
+	for _, e := range overrides {
+		if !seen[e.Key] {
+			seen[e.Key] = true
+			names = append(names, e.Key)
 		}
 	}
-	return vars
+	sort.Strings(names)
+	return names
+}
+
+func printEnvWarnings(envRes *envfile.Resolution) {
+	if envRes == nil || len(envRes.Warnings) == 0 {
+		return
+	}
+	prompt := ui.NewPrompt()
+	for _, w := range envRes.Warnings {
+		chatterBlock(prompt.RenderWarning(w))
+	}
 }
 
 func printProfileDriftWarnings(absPath string) {
@@ -449,11 +512,11 @@ func splitRunArgs(args []string, argsLenAtDash int) (string, []string, error) {
 // runCommandInContainer runs a one-shot command in the project's container instead of opening an
 // interactive session, then shows the same change summary an interactive session would and exits
 // with the command's status.
-func runCommandInContainer(containerName, imageName, absPath, workspacePath string, state *runtime.ContainerState, command []string) error {
+func runCommandInContainer(containerName, imageName, absPath, workspacePath string, state *runtime.ContainerState, command []string, envRes *envfile.Resolution) error {
 	runner, canExec := runtime.AsCommandRunner(rt)
 
 	if !state.Exists {
-		cfg := buildRunConfig(containerName, imageName, absPath, workspacePath, false, command)
+		cfg := buildRunConfig(containerName, imageName, absPath, workspacePath, false, command, envRes)
 
 		// Create the container without running anything, so it keeps the image's default shell as
 		// its init process: the command runs the same way it would in an existing container, and a
@@ -531,30 +594,26 @@ func startContainer(name, hostPath, workspacePath string) error {
 	return rt.StartInteractive(name)
 }
 
-// createAndStartContainerWithEnv creates a new container with effective passthrough env vars
-// and stamps the glovebox.passthrough_env label.
-func createAndStartContainerWithEnv(name, imageName, hostPath, workspacePath string, remove bool) error {
-	return rt.RunInteractive(buildRunConfig(name, imageName, hostPath, workspacePath, remove, nil))
+// createAndStartContainerWithEnv creates a new container with resolved env vars
+// and stamps the glovebox.passthrough_env label with all injected variable names.
+func createAndStartContainerWithEnv(name, imageName, hostPath, workspacePath string, remove bool, envRes *envfile.Resolution) error {
+	return rt.RunInteractive(buildRunConfig(name, imageName, hostPath, workspacePath, remove, nil, envRes))
 }
 
-// buildRunConfig assembles the runtime configuration for a project container, resolving
-// passthrough env vars and stamping the glovebox.passthrough_env label. When command is non-empty
-// it is the argv to run inside the container instead of the image's default interactive shell.
-func buildRunConfig(name, imageName, hostPath, workspacePath string, remove bool, command []string) runtime.RunConfig {
-	passthroughEnv, err := profile.EffectivePassthroughEnv(hostPath)
-	if err != nil {
-		passthroughEnv = nil
-	}
-
+// buildRunConfig assembles the runtime configuration for a project container, applying
+// resolved env vars (from -e, project/global env files, and passthrough_env) and stamping
+// the glovebox.passthrough_env label with all injected variable names (by name only).
+// When command is non-empty it is the argv to run inside the container instead of the
+// image's default interactive shell.
+func buildRunConfig(name, imageName, hostPath, workspacePath string, remove bool, command []string, envRes *envfile.Resolution) runtime.RunConfig {
 	env := make(map[string]string)
 	var injectedKeys []string
-	for _, envName := range passthroughEnv {
-		if val := os.Getenv(envName); val != "" {
-			env[envName] = val
-			injectedKeys = append(injectedKeys, envName)
+	if envRes != nil {
+		for k, v := range envRes.Values {
+			env[k] = v
 		}
+		injectedKeys = envRes.Keys()
 	}
-	sort.Strings(injectedKeys)
 	env["MISE_TRUSTED_CONFIG_PATHS"] = fmt.Sprintf("%s:%s/**", workspacePath, workspacePath)
 
 	labels := map[string]string{
