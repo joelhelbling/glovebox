@@ -16,22 +16,56 @@ import (
 // ErrAborted is returned when a user declines (or closes stdin on) an interactive confirmation prompt.
 var ErrAborted = errors.New("aborted")
 
-// checkDockerfileDrift checks whether a profile's generated Dockerfile or on-disk
-// Dockerfile has drifted from the last built DockerfileDigest.
-func checkDockerfileDrift(p *profile.Profile, expectedContent string) (profileChanged bool, fileModified bool) {
+// dockerfileDriftState classifies the drift state between a profile, its on-disk
+// Dockerfile, and the Dockerfile digest last built into an image on the active runtime.
+type dockerfileDriftState int
+
+const (
+	dockerfileUpToDate dockerfileDriftState = iota
+	dockerfileProfileChanged
+	dockerfileModified
+	dockerfileImageBehind
+)
+
+// checkDockerfileDrift checks whether a profile, its on-disk Dockerfile, or the
+// active runtime's built image has drifted. Missing BuiltDockerfileDigests for the
+// active runtime (or a nil runtime) is treated as unknown (no image-behind drift).
+func checkDockerfileDrift(p *profile.Profile, expectedContent string, r runtime.Runtime) dockerfileDriftState {
 	if p == nil || p.Build.DockerfileDigest == "" {
-		return false, false
+		return dockerfileUpToDate
 	}
 
+	var expectedDigest string
+	var profileChanged bool
 	if expectedContent != "" {
-		profileChanged = digest.Calculate(expectedContent) != p.Build.DockerfileDigest
+		expectedDigest = digest.Calculate(expectedContent)
+		profileChanged = expectedDigest != p.Build.DockerfileDigest
 	}
 
+	var fileModified bool
 	if currentFileDigest, err := digest.CalculateFile(p.DockerfilePath()); err == nil {
 		fileModified = currentFileDigest != p.Build.DockerfileDigest
 	}
 
-	return profileChanged, fileModified
+	var imageBehind bool
+	if r != nil {
+		if builtDigest := p.GetBuiltDockerfileDigest(r.ID()); builtDigest != "" {
+			if (expectedDigest != "" && expectedDigest != builtDigest) || p.Build.DockerfileDigest != builtDigest {
+				imageBehind = true
+			}
+		}
+	}
+
+	switch {
+	case profileChanged:
+		return dockerfileProfileChanged
+	case fileModified:
+		return dockerfileModified
+	case imageBehind:
+		return dockerfileImageBehind
+	default:
+		return dockerfileUpToDate
+	}
 }
 
 // checkBaseImageDrift reports whether glovebox:base has a different digest on the active
@@ -61,12 +95,13 @@ func collectProfileDriftWarnings(projectDir string, r runtime.Runtime) []string 
 	globalProfile, _ := profile.LoadGlobal()
 	projectProfile, _ := profile.LoadProject(projectDir)
 
-	var baseProfileChanged, baseFileModified bool
+	var baseState dockerfileDriftState
 	if globalProfile != nil && globalProfile.Build.DockerfileDigest != "" {
 		expectedBase, err := generator.GenerateBase(globalProfile.Mods)
-		if err == nil {
-			baseProfileChanged, baseFileModified = checkDockerfileDrift(globalProfile, expectedBase)
+		if err != nil {
+			expectedBase = ""
 		}
+		baseState = checkDockerfileDrift(globalProfile, expectedBase, r)
 	}
 
 	if projectProfile != nil {
@@ -75,35 +110,47 @@ func collectProfileDriftWarnings(projectDir string, r runtime.Runtime) []string 
 			baseMods = globalProfile.Mods
 		}
 
-		var projProfileChanged, projFileModified bool
+		var projState dockerfileDriftState
 		if projectProfile.Build.DockerfileDigest != "" {
 			expectedProj, err := generator.GenerateProject(projectProfile.Mods, baseMods)
-			if err == nil {
-				projProfileChanged, projFileModified = checkDockerfileDrift(projectProfile, expectedProj)
+			if err != nil {
+				expectedProj = ""
 			}
+			projState = checkDockerfileDrift(projectProfile, expectedProj, r)
 		}
 
-		if baseProfileChanged {
+		switch baseState {
+		case dockerfileProfileChanged:
 			warnings = append(warnings, `Base profile has changed since the base image was last built. Run "glovebox build --base" (and then "glovebox build") to update the image.`)
-		} else if baseFileModified {
+		case dockerfileModified:
 			warnings = append(warnings, `Base Dockerfile has been modified since last generation. Run "glovebox build --base" (and then "glovebox build") to rebuild.`)
+		case dockerfileImageBehind:
+			warnings = append(warnings, `Base Dockerfile has been regenerated since the base image was last built. Run "glovebox build --base" (and then "glovebox build") to update the image.`)
 		}
 
-		if projProfileChanged {
+		switch projState {
+		case dockerfileProfileChanged:
 			warnings = append(warnings, `Project profile has changed since the project image was last built. Run "glovebox build" to update the image.`)
-		} else if projFileModified {
+		case dockerfileModified:
 			warnings = append(warnings, `Project Dockerfile has been modified since last generation. Run "glovebox build" to rebuild.`)
-		} else if checkBaseImageDrift(projectProfile, r) {
-			warnings = append(warnings, `Base image glovebox:base has changed since this project image was built. Run "glovebox build" to update the image.`)
+		case dockerfileImageBehind:
+			warnings = append(warnings, `Project Dockerfile has been regenerated since the project image was last built. Run "glovebox build" to update the image.`)
+		default:
+			if checkBaseImageDrift(projectProfile, r) {
+				warnings = append(warnings, `Base image glovebox:base has changed since this project image was built. Run "glovebox build" to update the image.`)
+			}
 		}
 
 		return warnings
 	}
 
-	if baseProfileChanged {
+	switch baseState {
+	case dockerfileProfileChanged:
 		warnings = append(warnings, `Base profile has changed since the base image was last built. Run "glovebox build --base" to update the image.`)
-	} else if baseFileModified {
+	case dockerfileModified:
 		warnings = append(warnings, `Base Dockerfile has been modified since last generation. Run "glovebox build --base" to rebuild.`)
+	case dockerfileImageBehind:
+		warnings = append(warnings, `Base Dockerfile has been regenerated since the base image was last built. Run "glovebox build --base" to update the image.`)
 	}
 
 	return warnings

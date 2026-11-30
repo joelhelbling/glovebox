@@ -398,10 +398,15 @@ func TestPerRuntimeDigestsAndLegacyBaseMigration(t *testing.T) {
 	if got := p.GetBaseDigest("docker"); got != "" {
 		t.Errorf("GetBaseDigest(docker) = %q, want empty", got)
 	}
+	if got := p.GetBuiltDockerfileDigest("docker"); got != "" {
+		t.Errorf("GetBuiltDockerfileDigest(docker) = %q, want empty", got)
+	}
 
 	p.SetImageDigest("docker", "sha256:docker-img")
 	p.SetImageDigest("apple", "sha256:apple-img")
 	p.SetBaseDigest("docker", "sha256:docker-base")
+	p.SetBuiltDockerfileDigest("docker", "sha256:docker-df")
+	p.SetBuiltDockerfileDigest("apple", "sha256:apple-df")
 
 	// SetBaseDigest must clear legacy BaseDigest
 	if p.Build.BaseDigest != "" {
@@ -427,6 +432,15 @@ func TestPerRuntimeDigestsAndLegacyBaseMigration(t *testing.T) {
 	}
 	if loaded.GetBaseDigest("apple") != "" {
 		t.Errorf("loaded apple base digest = %q, want empty", loaded.GetBaseDigest("apple"))
+	}
+	if loaded.GetBuiltDockerfileDigest("docker") != "sha256:docker-df" {
+		t.Errorf("loaded docker built dockerfile digest = %q", loaded.GetBuiltDockerfileDigest("docker"))
+	}
+	if loaded.GetBuiltDockerfileDigest("apple") != "sha256:apple-df" {
+		t.Errorf("loaded apple built dockerfile digest = %q", loaded.GetBuiltDockerfileDigest("apple"))
+	}
+	if loaded.GetBuiltDockerfileDigest("podman") != "" {
+		t.Errorf("loaded podman built dockerfile digest = %q, want empty", loaded.GetBuiltDockerfileDigest("podman"))
 	}
 	if loaded.Build.BaseDigest != "" {
 		t.Errorf("loaded legacy BaseDigest = %q, want empty", loaded.Build.BaseDigest)

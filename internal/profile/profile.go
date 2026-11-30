@@ -18,13 +18,14 @@ const (
 
 // BuildInfo tracks when and how the Dockerfile was generated
 type BuildInfo struct {
-	LastBuiltAt      time.Time         `yaml:"last_built_at,omitempty"`
-	DockerfileDigest string            `yaml:"dockerfile_digest,omitempty"`
-	ImageName        string            `yaml:"image_name,omitempty"`
-	ImageDigests     map[string]string `yaml:"image_digests,omitempty"` // Digest of last `glovebox build` image, keyed by runtime ID
-	BaseDigests      map[string]string `yaml:"base_digests,omitempty"`  // For project profiles, tracks when base changed per runtime ID
-	BaseDigest       string            `yaml:"base_digest,omitempty"`   // Legacy single-runtime field (cleared once BaseDigests is written)
-	ContentHash      string            `yaml:"content_hash,omitempty"`  // Hash of mods list to detect manual edits
+	LastBuiltAt            time.Time         `yaml:"last_built_at,omitempty"`
+	DockerfileDigest       string            `yaml:"dockerfile_digest,omitempty"`
+	BuiltDockerfileDigests map[string]string `yaml:"built_dockerfile_digests,omitempty"` // Digest of Dockerfile last built into an image, keyed by runtime ID
+	ImageName              string            `yaml:"image_name,omitempty"`
+	ImageDigests           map[string]string `yaml:"image_digests,omitempty"` // Digest of last `glovebox build` image, keyed by runtime ID
+	BaseDigests            map[string]string `yaml:"base_digests,omitempty"`  // For project profiles, tracks when base changed per runtime ID
+	BaseDigest             string            `yaml:"base_digest,omitempty"`   // Legacy single-runtime field (cleared once BaseDigests is written)
+	ContentHash            string            `yaml:"content_hash,omitempty"`  // Hash of mods list to detect manual edits
 }
 
 // Profile represents a glovebox configuration
@@ -173,6 +174,27 @@ func (p *Profile) HasMod(id string) bool {
 func (p *Profile) UpdateBuildInfo(digest string) {
 	p.Build.LastBuiltAt = time.Now().UTC()
 	p.Build.DockerfileDigest = digest
+}
+
+// GetBuiltDockerfileDigest returns the recorded digest of the Dockerfile last built into
+// an image for the given runtime ID, or empty string if none is recorded for that runtime.
+func (p *Profile) GetBuiltDockerfileDigest(rtID string) string {
+	if p == nil || rtID == "" || p.Build.BuiltDockerfileDigests == nil {
+		return ""
+	}
+	return p.Build.BuiltDockerfileDigests[rtID]
+}
+
+// SetBuiltDockerfileDigest records the digest of the Dockerfile built into an image
+// for the given runtime ID.
+func (p *Profile) SetBuiltDockerfileDigest(rtID, dockerfileDigest string) {
+	if p == nil || rtID == "" || dockerfileDigest == "" {
+		return
+	}
+	if p.Build.BuiltDockerfileDigests == nil {
+		p.Build.BuiltDockerfileDigests = make(map[string]string)
+	}
+	p.Build.BuiltDockerfileDigests[rtID] = dockerfileDigest
 }
 
 // GetImageDigest returns the recorded built image digest for the given runtime ID,

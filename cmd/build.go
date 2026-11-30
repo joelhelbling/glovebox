@@ -273,7 +273,7 @@ func buildImage(p *profile.Profile, dockerfilePath, imageName, newContent, baseD
 	}
 
 	if buildGenerate {
-		// Save Dockerfile metadata only; do not alter built image or base digests.
+		// Save Dockerfile metadata only; do not alter built Dockerfile, image, or base digests.
 		if needWrite || p.Build.DockerfileDigest != effectiveDigest || p.Build.ImageName != imageName {
 			p.UpdateBuildInfo(effectiveDigest)
 			p.Build.ImageName = imageName
@@ -296,6 +296,7 @@ func buildImage(p *profile.Profile, dockerfilePath, imageName, newContent, baseD
 
 	p.UpdateBuildInfo(effectiveDigest)
 	p.Build.ImageName = imageName
+	p.SetBuiltDockerfileDigest(rt.ID(), effectiveDigest)
 	if builtDigest != "" {
 		p.SetImageDigest(rt.ID(), builtDigest)
 	}

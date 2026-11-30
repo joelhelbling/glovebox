@@ -431,3 +431,201 @@ func TestBuildModifiedDockerfilePrompt(t *testing.T) {
 		}
 	})
 }
+
+func TestBuildBuiltDockerfileDigests(t *testing.T) {
+	t.Run("generate-only on fresh profile never writes BuiltDockerfileDigests", func(t *testing.T) {
+		resetBuildGlobals(t)
+		tmpHome := t.TempDir()
+		t.Setenv("HOME", tmpHome)
+
+		globalPath, err := profile.GlobalPath()
+		if err != nil {
+			t.Fatal(err)
+		}
+		gp := profile.NewProfile()
+		gp.Mods = []string{"os/ubuntu"}
+		if err := gp.SaveTo(globalPath); err != nil {
+			t.Fatal(err)
+		}
+
+		stub := &stubRuntime{id: "docker", name: "Docker", imageDigests: map[string]string{}}
+		rt = stub
+		buildBase = true
+		buildGenerate = true
+
+		if err := runBuild(&cobra.Command{}, nil); err != nil {
+			t.Fatalf("runBuild(--generate-only) error: %v", err)
+		}
+		if len(stub.buildCalls) != 0 {
+			t.Fatalf("expected 0 build calls, got %v", stub.buildCalls)
+		}
+
+		reloaded, err := profile.LoadGlobal()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if reloaded.Build.DockerfileDigest == "" {
+			t.Error("expected DockerfileDigest to be populated after --generate-only")
+		}
+		if len(reloaded.Build.BuiltDockerfileDigests) != 0 {
+			t.Errorf("--generate-only must never write BuiltDockerfileDigests, got %v", reloaded.Build.BuiltDockerfileDigests)
+		}
+	})
+
+	t.Run("repro: build, add mod, generate-only keeps warning until build succeeds", func(t *testing.T) {
+		resetBuildGlobals(t)
+		tmpHome := t.TempDir()
+		t.Setenv("HOME", tmpHome)
+
+		globalPath, err := profile.GlobalPath()
+		if err != nil {
+			t.Fatal(err)
+		}
+		gp := profile.NewProfile()
+		gp.Mods = []string{"os/ubuntu"}
+		if err := gp.SaveTo(globalPath); err != nil {
+			t.Fatal(err)
+		}
+
+		projectDir := t.TempDir()
+		stub := &stubRuntime{
+			id:               "docker",
+			name:             "Docker",
+			imageDigests:     map[string]string{},
+			afterBuildDigest: map[string]string{"glovebox:base": "sha256:img-v1"},
+		}
+		rt = stub
+		buildBase = true
+
+		// 1. glovebox build
+		if err := runBuild(&cobra.Command{}, nil); err != nil {
+			t.Fatalf("initial build error: %v", err)
+		}
+		gp1, err := profile.LoadGlobal()
+		if err != nil {
+			t.Fatal(err)
+		}
+		d1 := gp1.Build.DockerfileDigest
+		if gp1.GetBuiltDockerfileDigest("docker") != d1 {
+			t.Fatalf("BuiltDockerfileDigests[docker] = %q, want %q", gp1.GetBuiltDockerfileDigest("docker"), d1)
+		}
+		if warnings := collectProfileDriftWarnings(projectDir, stub); len(warnings) != 0 {
+			t.Fatalf("expected 0 warnings after build, got %v", warnings)
+		}
+
+		// 2. glovebox add <mod>
+		gp1.AddMod("editors/vim-ubuntu")
+		if err := gp1.Save(); err != nil {
+			t.Fatal(err)
+		}
+		warnings := collectProfileDriftWarnings(projectDir, stub)
+		if len(warnings) != 1 || !strings.Contains(warnings[0], "Base profile has changed") {
+			t.Fatalf("expected profile changed warning after add, got %v", warnings)
+		}
+
+		// 3. glovebox build --generate-only
+		buildGenerate = true
+		if err := runBuild(&cobra.Command{}, nil); err != nil {
+			t.Fatalf("generate-only error: %v", err)
+		}
+		buildGenerate = false
+
+		gp2, err := profile.LoadGlobal()
+		if err != nil {
+			t.Fatal(err)
+		}
+		d2 := gp2.Build.DockerfileDigest
+		if d2 == d1 {
+			t.Fatal("expected DockerfileDigest to change after adding mod and regenerating")
+		}
+		if gp2.GetBuiltDockerfileDigest("docker") != d1 {
+			t.Errorf("--generate-only must preserve previous BuiltDockerfileDigests[docker]=%q, got %q", d1, gp2.GetBuiltDockerfileDigest("docker"))
+		}
+
+		// Both run drift warnings and status must still warn
+		warnings = collectProfileDriftWarnings(projectDir, stub)
+		if len(warnings) != 1 || !strings.Contains(warnings[0], "Base Dockerfile has been regenerated since the base image was last built") {
+			t.Fatalf("expected regenerated-not-rebuilt warning after --generate-only, got %v", warnings)
+		}
+		baseSec := buildBaseSection(gp2)
+		var sawUpToDate, sawRegenerated bool
+		for _, item := range baseSec.Items {
+			if item.Value == "Up to date" {
+				sawUpToDate = true
+			}
+			if item.Value == "Dockerfile regenerated; image not rebuilt" {
+				sawRegenerated = true
+			}
+		}
+		if sawUpToDate {
+			t.Errorf("status must not show 'Up to date' after --generate-only, items: %+v", baseSec.Items)
+		}
+		if !sawRegenerated {
+			t.Errorf("expected 'Dockerfile regenerated; image not rebuilt' in status, items: %+v", baseSec.Items)
+		}
+
+		// Failed build must keep BuiltDockerfileDigests at d1 and keep warning
+		stub.buildErr = errors.New("build boom")
+		if err := runBuild(&cobra.Command{}, nil); err == nil {
+			t.Fatal("expected build error")
+		}
+		stub.buildErr = nil
+		gpFailed, _ := profile.LoadGlobal()
+		if gpFailed.GetBuiltDockerfileDigest("docker") != d1 {
+			t.Errorf("failed build must not update BuiltDockerfileDigests[docker], got %q, want %q", gpFailed.GetBuiltDockerfileDigest("docker"), d1)
+		}
+		if warnings := collectProfileDriftWarnings(projectDir, stub); len(warnings) != 1 {
+			t.Errorf("expected warning to remain after failed build, got %v", warnings)
+		}
+
+		// 4. Successful glovebox build clears warning
+		stub.afterBuildDigest["glovebox:base"] = "sha256:img-v2"
+		if err := runBuild(&cobra.Command{}, nil); err != nil {
+			t.Fatalf("rebuild error: %v", err)
+		}
+		gp3, err := profile.LoadGlobal()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if gp3.GetBuiltDockerfileDigest("docker") != d2 {
+			t.Errorf("BuiltDockerfileDigests[docker] = %q, want %q after rebuild", gp3.GetBuiltDockerfileDigest("docker"), d2)
+		}
+		if warnings := collectProfileDriftWarnings(projectDir, stub); len(warnings) != 0 {
+			t.Errorf("expected 0 warnings after successful rebuild, got %v", warnings)
+		}
+	})
+
+	t.Run("cross-runtime build records active runtime built digest without clobbering others", func(t *testing.T) {
+		resetBuildGlobals(t)
+		gp, origDF := setupBaseProfileForBuildTest(t)
+		origDigest := digest.Calculate(origDF)
+		gp.SetBuiltDockerfileDigest("docker", "sha256:older-docker-df")
+		if err := gp.Save(); err != nil {
+			t.Fatal(err)
+		}
+
+		stub := &stubRuntime{
+			id:               "apple",
+			name:             "Apple Containers",
+			imageDigests:     map[string]string{"glovebox:base": "sha256:apple-old"},
+			afterBuildDigest: map[string]string{"glovebox:base": "sha256:apple-new"},
+		}
+		rt = stub
+		buildBase = true
+
+		if err := runBuild(&cobra.Command{}, nil); err != nil {
+			t.Fatalf("apple build error: %v", err)
+		}
+
+		reloaded, err := profile.LoadGlobal()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if reloaded.GetBuiltDockerfileDigest("apple") != origDigest {
+			t.Errorf("apple built dockerfile digest = %q, want %q", reloaded.GetBuiltDockerfileDigest("apple"), origDigest)
+		}
+		if reloaded.GetBuiltDockerfileDigest("docker") != "sha256:older-docker-df" {
+			t.Errorf("docker built dockerfile digest should be preserved, got %q", reloaded.GetBuiltDockerfileDigest("docker"))
+		}
+	})
+}

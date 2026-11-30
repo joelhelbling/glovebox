@@ -143,6 +143,195 @@ func TestCollectProfileDriftWarnings(t *testing.T) {
 	})
 }
 
+func TestCheckDockerfileDriftStates(t *testing.T) {
+	dockerRT := &stubRuntime{id: "docker", name: "Docker"}
+	appleRT := &stubRuntime{id: "apple", name: "Apple Containers"}
+
+	setup := func(t *testing.T) (*profile.Profile, string) {
+		t.Helper()
+		tmpHome := t.TempDir()
+		t.Setenv("HOME", tmpHome)
+		globalPath, err := profile.GlobalPath()
+		if err != nil {
+			t.Fatal(err)
+		}
+		gp := profile.NewProfile()
+		gp.Mods = []string{"os/ubuntu"}
+		df, err := generator.GenerateBase(gp.Mods)
+		if err != nil {
+			t.Fatal(err)
+		}
+		d := digest.Calculate(df)
+		gp.UpdateBuildInfo(d)
+		gp.SetBuiltDockerfileDigest("docker", d)
+		if err := gp.SaveTo(globalPath); err != nil {
+			t.Fatal(err)
+		}
+		gp.IsGlobal = true
+		if err := os.WriteFile(gp.DockerfilePath(), []byte(df), 0644); err != nil {
+			t.Fatal(err)
+		}
+		return gp, df
+	}
+
+	t.Run("up to date", func(t *testing.T) {
+		gp, df := setup(t)
+		if got := checkDockerfileDrift(gp, df, dockerRT); got != dockerfileUpToDate {
+			t.Errorf("got state %v, want dockerfileUpToDate", got)
+		}
+	})
+
+	t.Run("profile changed", func(t *testing.T) {
+		gp, df := setup(t)
+		if got := checkDockerfileDrift(gp, df+"\n# new mod\n", dockerRT); got != dockerfileProfileChanged {
+			t.Errorf("got state %v, want dockerfileProfileChanged", got)
+		}
+	})
+
+	t.Run("Dockerfile edited by hand", func(t *testing.T) {
+		gp, df := setup(t)
+		if err := os.WriteFile(gp.DockerfilePath(), []byte(df+"\n# manual edit\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if got := checkDockerfileDrift(gp, df, dockerRT); got != dockerfileModified {
+			t.Errorf("got state %v, want dockerfileModified", got)
+		}
+	})
+
+	t.Run("Dockerfile regenerated but image not rebuilt", func(t *testing.T) {
+		gp, df := setup(t)
+		newDF := df + "\n# regenerated for new mod\n"
+		if err := os.WriteFile(gp.DockerfilePath(), []byte(newDF), 0644); err != nil {
+			t.Fatal(err)
+		}
+		// Simulate --generate-only: updates DockerfileDigest without updating BuiltDockerfileDigests
+		gp.UpdateBuildInfo(digest.Calculate(newDF))
+
+		if got := checkDockerfileDrift(gp, newDF, dockerRT); got != dockerfileImageBehind {
+			t.Errorf("got state %v, want dockerfileImageBehind", got)
+		}
+	})
+
+	t.Run("cross-runtime missing built digest treated as unknown (no warning)", func(t *testing.T) {
+		gp, df := setup(t)
+		newDF := df + "\n# regenerated for new mod\n"
+		if err := os.WriteFile(gp.DockerfilePath(), []byte(newDF), 0644); err != nil {
+			t.Fatal(err)
+		}
+		gp.UpdateBuildInfo(digest.Calculate(newDF))
+
+		// docker built the old Dockerfile -> warns
+		if got := checkDockerfileDrift(gp, newDF, dockerRT); got != dockerfileImageBehind {
+			t.Errorf("docker: got state %v, want dockerfileImageBehind", got)
+		}
+		// apple has no BuiltDockerfileDigests entry -> unknown (no warning)
+		if got := checkDockerfileDrift(gp, newDF, appleRT); got != dockerfileUpToDate {
+			t.Errorf("apple: got state %v, want dockerfileUpToDate", got)
+		}
+		// nil runtime -> unknown (no warning)
+		if got := checkDockerfileDrift(gp, newDF, nil); got != dockerfileUpToDate {
+			t.Errorf("nil runtime: got state %v, want dockerfileUpToDate", got)
+		}
+
+		// After apple builds newDF, apple is up to date while docker remains behind
+		gp.SetBuiltDockerfileDigest("apple", digest.Calculate(newDF))
+		if got := checkDockerfileDrift(gp, newDF, appleRT); got != dockerfileUpToDate {
+			t.Errorf("apple after build: got state %v, want dockerfileUpToDate", got)
+		}
+		if got := checkDockerfileDrift(gp, newDF, dockerRT); got != dockerfileImageBehind {
+			t.Errorf("docker while apple built: got state %v, want dockerfileImageBehind", got)
+		}
+	})
+
+	t.Run("legacy profile without BuiltDockerfileDigests produces no false warnings", func(t *testing.T) {
+		gp, df := setup(t)
+		gp.Build.BuiltDockerfileDigests = nil
+		if got := checkDockerfileDrift(gp, df, dockerRT); got != dockerfileUpToDate {
+			t.Errorf("legacy profile up to date: got %v, want dockerfileUpToDate", got)
+		}
+		if got := checkDockerfileDrift(gp, df+"\n# added mod\n", dockerRT); got != dockerfileProfileChanged {
+			t.Errorf("legacy profile changed: got %v, want dockerfileProfileChanged", got)
+		}
+	})
+}
+
+func TestCollectProfileDriftWarningsAfterGenerateOnly(t *testing.T) {
+	tmpHome := t.TempDir()
+	t.Setenv("HOME", tmpHome)
+
+	globalPath, err := profile.GlobalPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	gp := profile.NewProfile()
+	gp.Mods = []string{"os/ubuntu"}
+	baseDF1, err := generator.GenerateBase(gp.Mods)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gp.UpdateBuildInfo(digest.Calculate(baseDF1))
+	gp.SetBuiltDockerfileDigest("docker", digest.Calculate(baseDF1))
+	if err := gp.SaveTo(globalPath); err != nil {
+		t.Fatal(err)
+	}
+	gp.IsGlobal = true
+	if err := os.WriteFile(gp.DockerfilePath(), []byte(baseDF1), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	projectDir := filepath.Join(t.TempDir(), "proj")
+	pp := profile.NewProfile()
+	pp.Mods = []string{"editors/vim-ubuntu"}
+	projDF1, err := generator.GenerateProject(pp.Mods, gp.Mods)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pp.UpdateBuildInfo(digest.Calculate(projDF1))
+	pp.SetBuiltDockerfileDigest("docker", digest.Calculate(projDF1))
+	pp.SetBaseDigest("docker", "sha256:base-v1")
+	if err := pp.SaveTo(profile.ProjectPath(projectDir)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(pp.DockerfilePath(), []byte(projDF1), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	dockerStub := &stubRuntime{
+		id:           "docker",
+		name:         "Docker",
+		imageDigests: map[string]string{"glovebox:base": "sha256:base-v1"},
+	}
+	appleStub := &stubRuntime{
+		id:           "apple",
+		name:         "Apple Containers",
+		imageDigests: map[string]string{"glovebox:base": "sha256:apple-base"},
+	}
+
+	// Simulate project add + --generate-only
+	pp.AddMod("ai/claude-code")
+	projDF2, err := generator.GenerateProject(pp.Mods, gp.Mods)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pp.UpdateBuildInfo(digest.Calculate(projDF2))
+	if err := pp.Save(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(pp.DockerfilePath(), []byte(projDF2), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	gotDocker := collectProfileDriftWarnings(projectDir, dockerStub)
+	if len(gotDocker) != 1 || !strings.Contains(gotDocker[0], "Project Dockerfile has been regenerated since the project image was last built") {
+		t.Errorf("docker warnings = %v, want project regenerated warning", gotDocker)
+	}
+
+	// Cross-runtime: apple has no BuiltDockerfileDigests entry -> no false warnings
+	if gotApple := collectProfileDriftWarnings(projectDir, appleStub); len(gotApple) != 0 {
+		t.Errorf("apple warnings = %v, want none", gotApple)
+	}
+}
+
 func TestCheckContainerDriftBidirectionalAndLegacy(t *testing.T) {
 	tmpHome := t.TempDir()
 	t.Setenv("HOME", tmpHome)

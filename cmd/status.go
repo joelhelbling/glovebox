@@ -358,24 +358,49 @@ func getDockerfileStatusItems(p *profile.Profile, dockerfilePath string, generat
 	if genErr != nil {
 		expectedContent = ""
 	}
-	profileChanged, fileModified := checkDockerfileDrift(p, expectedContent)
+	driftState := checkDockerfileDrift(p, expectedContent, rt)
 
-	if !fileModified {
+	rebuildHint := "Run 'glovebox build' to rebuild."
+	if p.IsGlobal {
+		rebuildHint = "Run 'glovebox build --base' to rebuild."
+	}
+
+	switch driftState {
+	case dockerfileUpToDate:
 		items = append(items,
 			ui.StatusItem{Value: "Up to date", Status: ui.StatusOK, Indent: 1},
 		)
+		if !p.Build.LastBuiltAt.IsZero() {
+			items = append(items,
+				ui.StatusItem{Value: fmt.Sprintf("Last built: %s", p.Build.LastBuiltAt.Local().Format("2006-01-02 15:04:05 MST")), Status: ui.StatusInfo, Indent: 1},
+			)
+		}
+	case dockerfileImageBehind:
 		items = append(items,
-			ui.StatusItem{Value: fmt.Sprintf("Last built: %s", p.Build.LastBuiltAt.Local().Format("2006-01-02 15:04:05 MST")), Status: ui.StatusInfo, Indent: 1},
+			ui.StatusItem{
+				Value:  "Dockerfile regenerated; image not rebuilt",
+				Status: ui.StatusWarning,
+				Indent: 1,
+				Note:   rebuildHint,
+			},
 		)
-	} else {
+	case dockerfileProfileChanged:
 		items = append(items,
-			ui.StatusItem{Value: "Modified since generation", Status: ui.StatusWarning, Indent: 1},
+			ui.StatusItem{
+				Value:  "Profile has changed since last build",
+				Status: ui.StatusWarning,
+				Indent: 1,
+				Note:   rebuildHint,
+			},
 		)
-	}
-
-	if genErr == nil && profileChanged {
+	case dockerfileModified:
 		items = append(items,
-			ui.StatusItem{Value: "Profile has changed since last build", Status: ui.StatusWarning, Indent: 1},
+			ui.StatusItem{
+				Value:  "Modified since generation",
+				Status: ui.StatusWarning,
+				Indent: 1,
+				Note:   rebuildHint,
+			},
 		)
 	}
 
