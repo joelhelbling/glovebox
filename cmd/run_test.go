@@ -2191,10 +2191,15 @@ func TestRunEnvFilesAndCLIOverrides(t *testing.T) {
 			}
 		}
 
-		// Label records all injected names from all sources (by name only, never values)
+		// Label records all injected names from all sources (by name only, never values),
+		// and CLIEnvLabel records which names came from -e so drift exempts them.
 		wantLabel := "CLI_TARGET,GLOBAL_ONLY,MY_API_TOKEN,ONE_OFF,PROJ_ONLY,SHARED_KEY"
 		if got := cfg.Labels[runtime.PassthroughEnvLabel]; got != wantLabel {
 			t.Errorf("label = %q, want %q", got, wantLabel)
+		}
+		wantCLILabel := "CLI_TARGET,ONE_OFF"
+		if got := cfg.Labels[runtime.CLIEnvLabel]; got != wantCLILabel {
+			t.Errorf("CLIEnvLabel = %q, want %q", got, wantCLILabel)
 		}
 
 		// Banner shows variable names + sources, NEVER any secret value

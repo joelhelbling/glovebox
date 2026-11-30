@@ -208,7 +208,10 @@ func runInitWithReader(cmd *cobra.Command, reader *bufio.Reader, skipPostInit bo
 	colorGreen.Printf("✓ Profile created at %s\n", profilePath)
 
 	if !initBase {
-		if added, err := envfile.EnsureGitignore(projectDir); err == nil && added {
+		added, err := envfile.EnsureGitignore(projectDir)
+		if err != nil {
+			colorYellow.Printf("Warning: could not update .gitignore (%v). Add .glovebox/env to .gitignore manually.\n", err)
+		} else if added {
 			colorGreen.Println("✓ Added .glovebox/env to .gitignore")
 		}
 	}

@@ -608,16 +608,21 @@ func createAndStartContainerWithEnv(name, imageName, hostPath, workspacePath str
 func buildRunConfig(name, imageName, hostPath, workspacePath string, remove bool, command []string, envRes *envfile.Resolution) runtime.RunConfig {
 	env := make(map[string]string)
 	var injectedKeys []string
+	var cliKeys []string
 	if envRes != nil {
 		for k, v := range envRes.Values {
 			env[k] = v
 		}
 		injectedKeys = envRes.Keys()
+		cliKeys = envRes.CLIOverrideKeys()
 	}
 	env["MISE_TRUSTED_CONFIG_PATHS"] = fmt.Sprintf("%s:%s/**", workspacePath, workspacePath)
 
 	labels := map[string]string{
 		runtime.PassthroughEnvLabel: strings.Join(injectedKeys, ","),
+	}
+	if len(cliKeys) > 0 {
+		labels[runtime.CLIEnvLabel] = strings.Join(cliKeys, ",")
 	}
 
 	return runtime.RunConfig{

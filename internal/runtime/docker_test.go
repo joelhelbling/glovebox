@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
@@ -307,21 +308,56 @@ func TestDockerRuntime_buildRunArgs(t *testing.T) {
 		}
 	})
 
-	t.Run("env vars", func(t *testing.T) {
+	t.Run("env vars pass name-only on argv (never values)", func(t *testing.T) {
 		args := rt.buildRunArgs(RunConfig{
 			ContainerName: "test",
 			ImageName:     "test:latest",
 			HostPath:      "/path",
 			WorkspacePath: "/workspace",
-			Env:           map[string]string{"API_KEY": "secret", "FOO": "bar"},
+			Env:           map[string]string{"API_KEY": "super-secret-value-123", "FOO": "bar-secret-456"},
 		})
 
 		argsStr := strings.Join(args, " ")
-		if !strings.Contains(argsStr, "-e API_KEY=secret") {
-			t.Error("expected API_KEY env var in args")
+		if !strings.Contains(argsStr, "-e API_KEY") {
+			t.Errorf("expected name-only -e API_KEY in args, got: %s", argsStr)
 		}
-		if !strings.Contains(argsStr, "-e FOO=bar") {
-			t.Error("expected FOO env var in args")
+		if !strings.Contains(argsStr, "-e FOO") {
+			t.Errorf("expected name-only -e FOO in args, got: %s", argsStr)
+		}
+		if strings.Contains(argsStr, "super-secret-value-123") || strings.Contains(argsStr, "bar-secret-456") {
+			t.Errorf("argv leaked secret value: %s", argsStr)
+		}
+	})
+
+	t.Run("mergeChildEnv replaces existing keys and preserves empty overrides", func(t *testing.T) {
+		base := []string{"PATH=/usr/bin", "SHARED=host-old", "KEEP=yes"}
+		merged := mergeChildEnv(base, map[string]string{
+			"SHARED":   "file-new",
+			"NEW_KEY":  "secret-val",
+			"EMPTY_OV": "",
+		})
+		got := parseEnvList(merged)
+		if got["PATH"] != "/usr/bin" || got["KEEP"] != "yes" {
+			t.Errorf("unrelated host env vars lost: %v", got)
+		}
+		if got["SHARED"] != "file-new" {
+			t.Errorf("SHARED = %q, want file-new", got["SHARED"])
+		}
+		if got["NEW_KEY"] != "secret-val" {
+			t.Errorf("NEW_KEY = %q, want secret-val", got["NEW_KEY"])
+		}
+		if v, ok := got["EMPTY_OV"]; !ok || v != "" {
+			t.Errorf("EMPTY_OV = (%q, %v), want (\"\", true)", v, ok)
+		}
+		// Ensure SHARED only appears once in merged env
+		sharedCount := 0
+		for _, e := range merged {
+			if strings.HasPrefix(e, "SHARED=") {
+				sharedCount++
+			}
+		}
+		if sharedCount != 1 {
+			t.Errorf("expected SHARED once in merged env, got %d (%v)", sharedCount, merged)
 		}
 	})
 
@@ -662,7 +698,8 @@ exit 0`)
 }
 
 func TestDockerRuntime_CreateDetached(t *testing.T) {
-	logPath := withFakeCLIScript(t, "docker", "exit 0")
+	envFile := filepath.Join(t.TempDir(), "captured-env")
+	logPath := withFakeCLIScript(t, "docker", fmt.Sprintf(`printf '%%s' "$FOO" > %q; exit 0`, envFile))
 
 	rt := NewDocker(Stdio{})
 	err := rt.CreateDetached(RunConfig{
@@ -671,7 +708,7 @@ func TestDockerRuntime_CreateDetached(t *testing.T) {
 		HostPath:      "/home/user/app",
 		WorkspacePath: "/app",
 		Hostname:      "glovebox",
-		Env:           map[string]string{"FOO": "bar"},
+		Env:           map[string]string{"FOO": "super-secret-bar"},
 		Labels:        map[string]string{"glovebox.passthrough_env": "FOO"},
 		Command:       []string{"should", "not", "run"},
 	})
@@ -687,10 +724,17 @@ func TestDockerRuntime_CreateDetached(t *testing.T) {
 	if !strings.HasPrefix(call, "create -it ") {
 		t.Errorf("expected 'create -it ...' (a recorded TTY keeps the container alive when started detached), got: %s", call)
 	}
-	for _, want := range []string{"--name glovebox-app-12345678", "-v /home/user/app:/app", "-w /app", "--hostname glovebox", "-e FOO=bar", "--label glovebox.passthrough_env=FOO", "glovebox:base"} {
+	for _, want := range []string{"--name glovebox-app-12345678", "-v /home/user/app:/app", "-w /app", "--hostname glovebox", "-e FOO", "--label glovebox.passthrough_env=FOO", "glovebox:base"} {
 		if !strings.Contains(call, want) {
 			t.Errorf("expected %q in %q", want, call)
 		}
+	}
+	if strings.Contains(call, "super-secret-bar") {
+		t.Errorf("CreateDetached argv must not contain secret value: %s", call)
+	}
+	gotEnv, readErr := os.ReadFile(envFile)
+	if readErr != nil || string(gotEnv) != "super-secret-bar" {
+		t.Errorf("expected docker child env FOO=super-secret-bar, got (%q, %v)", string(gotEnv), readErr)
 	}
 	if strings.Contains(call, "should not run") {
 		t.Errorf("CreateDetached must not run a command; the container keeps the image's default process: %s", call)

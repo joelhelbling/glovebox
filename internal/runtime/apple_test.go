@@ -3,6 +3,9 @@ package runtime
 import (
 	"bytes"
 	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -351,21 +354,24 @@ func TestAppleRuntime_buildRunArgs(t *testing.T) {
 		}
 	})
 
-	t.Run("env vars sorted deterministically", func(t *testing.T) {
+	t.Run("env vars sorted deterministically and name-only on argv (never values)", func(t *testing.T) {
 		args := rt.buildRunArgs(RunConfig{
 			ContainerName: "test",
 			ImageName:     "test:latest",
 			HostPath:      "/path",
 			WorkspacePath: "/workspace",
-			Env:           map[string]string{"ZZZ": "last", "AAA": "first"},
+			Env:           map[string]string{"ZZZ": "secret-last-999", "AAA": "secret-first-111"},
 		})
 
 		argsStr := strings.Join(args, " ")
-		if !strings.Contains(argsStr, "-e AAA=first") {
-			t.Error("expected AAA env var in args")
+		if !strings.Contains(argsStr, "-e AAA") {
+			t.Errorf("expected name-only -e AAA in args, got: %s", argsStr)
 		}
-		if !strings.Contains(argsStr, "-e ZZZ=last") {
-			t.Error("expected ZZZ env var in args")
+		if !strings.Contains(argsStr, "-e ZZZ") {
+			t.Errorf("expected name-only -e ZZZ in args, got: %s", argsStr)
+		}
+		if strings.Contains(argsStr, "secret-first-111") || strings.Contains(argsStr, "secret-last-999") {
+			t.Errorf("argv leaked secret value: %s", argsStr)
 		}
 
 		// Verify AAA comes before ZZZ
@@ -932,6 +938,37 @@ func TestAppleRuntime_RunInteractive_commandStatus(t *testing.T) {
 		}
 		if err == nil {
 			t.Error("expected an error")
+		}
+	})
+
+	t.Run("env values pass via child process environment and never appear in CLI argv", func(t *testing.T) {
+		envFile := filepath.Join(t.TempDir(), "captured-env")
+		logPath := withFakeCLIScript(t, "container", fmt.Sprintf(`printf '%%s' "$API_SECRET" > %q; exit 0`, envFile))
+
+		err := NewApple(Stdio{}).RunInteractive(RunConfig{
+			ContainerName: "c",
+			ImageName:     "img:1",
+			HostPath:      "/p",
+			WorkspacePath: "/p",
+			Env:           map[string]string{"API_SECRET": "apple-secret-value-999"},
+		})
+		if err != nil {
+			t.Fatalf("RunInteractive error: %v", err)
+		}
+
+		calls := fakeCLICalls(t, logPath)
+		if len(calls) != 1 {
+			t.Fatalf("expected 1 container call, got %q", calls)
+		}
+		if !strings.Contains(calls[0], "-e API_SECRET") {
+			t.Errorf("expected name-only -e API_SECRET in argv, got: %s", calls[0])
+		}
+		if strings.Contains(calls[0], "apple-secret-value-999") {
+			t.Errorf("Apple CLI argv leaked secret value: %s", calls[0])
+		}
+		gotEnv, readErr := os.ReadFile(envFile)
+		if readErr != nil || string(gotEnv) != "apple-secret-value-999" {
+			t.Errorf("expected child env API_SECRET=apple-secret-value-999, got (%q, %v)", string(gotEnv), readErr)
 		}
 	})
 }
