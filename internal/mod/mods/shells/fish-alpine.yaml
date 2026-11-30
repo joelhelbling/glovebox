@@ -10,6 +10,9 @@ run_as_root: |
   apk add --no-cache fish
   sed -i "s|/bin/bash|/usr/bin/fish|" /etc/passwd
   mkdir -p /home/dev/.config/fish
+  if [ ! -f /home/dev/.config/fish/config.fish ]; then
+    printf 'if status is-interactive\n    # Commands to run in interactive sessions can go here\nend\n' > /home/dev/.config/fish/config.fish
+  fi
   chown -R dev:dev /home/dev/.config/fish
 
 env:

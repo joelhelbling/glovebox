@@ -10,6 +10,9 @@ run_as_root: |
   dnf install -y fish && dnf clean all
   usermod -s /usr/bin/fish dev
   mkdir -p /home/dev/.config/fish
+  if [ ! -f /home/dev/.config/fish/config.fish ]; then
+    printf 'if status is-interactive\n    # Commands to run in interactive sessions can go here\nend\n' > /home/dev/.config/fish/config.fish
+  fi
   chown -R dev:dev /home/dev/.config/fish
 
 env:

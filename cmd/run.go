@@ -377,13 +377,11 @@ func getContainerDiff(name string) ([]string, error) {
 
 // noisePatterns contains substrings that indicate a noisy file
 var noisePatterns = []string{
-	// Shell history and startup state files
+	// Shell history files
 	".bash_history",
 	".zsh_history",
 	".local/share/fish/fish_history",
 	".zsh_sessions",
-	".zcompdump",
-	".zcompcache",
 	".history",
 	// Cache directories
 	"/.cache/",
@@ -409,28 +407,34 @@ var noisePatterns = []string{
 }
 
 // homeNoiseAddedPaths are exact paths under a user's home directory (/home/dev/ or /root/)
-// that shells auto-create on first startup. They are filtered only when added ("A") so
-// modifications ("C"), deletions ("D"), and matching paths outside home directories
-// (e.g. /srv/dotfiles/.config/fish/...) are still reported.
+// observed to be auto-created by shells on a no-op first startup. They are filtered only
+// when added ("A") so modifications ("C"), deletions ("D"), and matching paths outside
+// home directories (e.g. /srv/dotfiles/.config/fish/..., /etc/zsh/.zcompdump) are still
+// reported.
 //
-// Deliberate trade-off:
-//   - ~/.config/fish/config.fish is NOT listed here because user edits to config.fish must
-//     never be silently discarded by `run --fresh` (so fish 3.x on Alpine reports its
-//     auto-created config.fish once on first run).
-//   - ~/.config/fish/fish_variables is filtered only on "A" (first-run creation by fish 3.x);
-//     edits to a committed fish_variables ("C") are still reported, while first-session
-//     `set -U` / `fish_add_path` before committing is a known pattern-based trade-off.
+// Deliberate trade-offs:
+//   - ~/.config/fish/config.fish is NOT listed here (it is pre-created by the fish mods at
+//     image build so no-op sessions stay clean while any user edit to config.fish is always
+//     reported as "C" and never dropped by `run --fresh`).
+//   - ~/.config/fish/fish_variables is filtered only on "A" (auto-created on first startup
+//     by fish 3.x on Alpine and Fedora); edits to a committed fish_variables ("C") are still
+//     reported, while first-session `set -U` / `fish_add_path` before committing shares that
+//     newly-created file (an inherent trade-off of pattern filtering vs. a baseline snapshot).
 var homeNoiseAddedPaths = map[string]bool{
-	"/home/dev/.local/share/fish":           true,
-	"/root/.local/share/fish":               true,
-	"/home/dev/.config/fish/functions":      true,
-	"/root/.config/fish/functions":          true,
-	"/home/dev/.config/fish/completions":    true,
-	"/root/.config/fish/completions":        true,
-	"/home/dev/.config/fish/conf.d":         true,
-	"/root/.config/fish/conf.d":             true,
-	"/home/dev/.config/fish/fish_variables": true,
-	"/root/.config/fish/fish_variables":     true,
+	"/home/dev/.zcompdump":                              true,
+	"/root/.zcompdump":                                  true,
+	"/home/dev/.local/share/fish":                       true,
+	"/root/.local/share/fish":                           true,
+	"/home/dev/.local/share/fish/generated_completions": true,
+	"/root/.local/share/fish/generated_completions":     true,
+	"/home/dev/.config/fish/functions":                  true,
+	"/root/.config/fish/functions":                      true,
+	"/home/dev/.config/fish/completions":                true,
+	"/root/.config/fish/completions":                    true,
+	"/home/dev/.config/fish/conf.d":                     true,
+	"/root/.config/fish/conf.d":                         true,
+	"/home/dev/.config/fish/fish_variables":             true,
+	"/root/.config/fish/fish_variables":                 true,
 }
 
 // homeNoiseAddedParentDirs are standard XDG/shell parent directories under home that may
