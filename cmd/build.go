@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -239,13 +240,13 @@ func buildImage(p *profile.Profile, dockerfilePath, imageName, newContent, baseD
 			// Prompt for action
 			action, err := promptBuildAction()
 			if err != nil {
+				if errors.Is(err, ErrAborted) {
+					fmt.Println("Aborted.")
+				}
 				return err
 			}
 
 			switch action {
-			case "abort":
-				fmt.Println("Aborted.")
-				return nil
 			case "keep":
 				needWrite = false
 				effectiveDigest = existingDigest
@@ -319,7 +320,7 @@ func promptBuildAction() (string, error) {
 	reader := bufio.NewReader(promptReader)
 	fmt.Print("Proceed? [r]egenerate / [k]eep changes / [a]bort: ")
 	input, err := reader.ReadString('\n')
-	if err != nil {
+	if err != nil && !errors.Is(err, io.EOF) {
 		return "", err
 	}
 
@@ -329,10 +330,8 @@ func promptBuildAction() (string, error) {
 		return "regenerate", nil
 	case "k", "keep":
 		return "keep", nil
-	case "a", "abort", "":
-		return "abort", nil
 	default:
-		return "abort", nil
+		return "", ErrAborted
 	}
 }
 
