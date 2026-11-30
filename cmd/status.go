@@ -262,10 +262,13 @@ func buildContainerSection(cwd string, rtErr error) ui.StatusSection {
 				caps := rt.Capabilities()
 				if caps.SupportsDiff {
 					changes, err := getContainerChanges(containerName)
-					if err == nil && len(changes) > 0 {
-						section.Items = append(section.Items,
-							ui.StatusItem{Label: "Changes", Value: fmt.Sprintf("%d uncommitted", len(changes)), Status: ui.StatusWarning},
-						)
+					if err == nil {
+						summary := summarizeChanges(changes, "/"+dirName)
+						if len(summary) > 0 {
+							section.Items = append(section.Items,
+								ui.StatusItem{Label: "Changes", Value: fmt.Sprintf("%d uncommitted", len(summary)), Status: ui.StatusWarning},
+							)
+						}
 					}
 				}
 			}

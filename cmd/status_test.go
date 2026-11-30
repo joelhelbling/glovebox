@@ -674,3 +674,108 @@ func TestStatusDockerfileDriftStates(t *testing.T) {
 		}
 	})
 }
+
+func TestStatusContainerChangesFilteringAndAgreement(t *testing.T) {
+	origRT := rt
+	t.Cleanup(func() { rt = origRT })
+
+	t.Run("stopped container with only shell startup noise shows no Changes item", func(t *testing.T) {
+		tmpHome := t.TempDir()
+		t.Setenv("HOME", tmpHome)
+		projectDir := filepath.Join(t.TempDir(), "my-app")
+		if err := os.MkdirAll(projectDir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		cName := docker.ContainerName(projectDir)
+
+		rt = &stubRuntime{
+			id:   "docker",
+			name: "Docker",
+			caps: runtime.Capabilities{SupportsDiff: true, SupportsCommit: true},
+			imageDigests: map[string]string{
+				"glovebox:base": "sha256:base",
+			},
+			containerStates: map[string]*runtime.ContainerState{
+				cName: {Exists: true, Running: false, ImageDigest: "sha256:base"},
+			},
+			diffs: map[string][]runtime.FileDiff{
+				cName: {
+					{ChangeType: "A", Path: "/my-app"},
+					{ChangeType: "C", Path: "/home"},
+					{ChangeType: "C", Path: "/home/dev"},
+					{ChangeType: "A", Path: "/home/dev/.bash_history"},
+					{ChangeType: "A", Path: "/home/dev/.zcompdump"},
+					{ChangeType: "A", Path: "/home/dev/.cache"},
+					{ChangeType: "A", Path: "/home/dev/.cache/fish"},
+					{ChangeType: "A", Path: "/home/dev/.cache/fish/generated_completions"},
+					{ChangeType: "C", Path: "/home/dev/.local"},
+					{ChangeType: "A", Path: "/home/dev/.local/share"},
+					{ChangeType: "A", Path: "/home/dev/.local/share/fish"},
+					{ChangeType: "A", Path: "/home/dev/.local/share/fish/fish_history"},
+				},
+			},
+		}
+
+		sec := buildContainerSection(projectDir, nil)
+		for _, item := range sec.Items {
+			if item.Label == "Changes" {
+				t.Errorf("expected no Changes item for noise-only container, got: %+v", item)
+			}
+		}
+	})
+
+	t.Run("stopped container with real changes shows filtered summary count matching summarizeChanges", func(t *testing.T) {
+		tmpHome := t.TempDir()
+		t.Setenv("HOME", tmpHome)
+		projectDir := filepath.Join(t.TempDir(), "my-app")
+		if err := os.MkdirAll(projectDir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		cName := docker.ContainerName(projectDir)
+
+		rawDiffs := []runtime.FileDiff{
+			{ChangeType: "A", Path: "/my-app"},
+			{ChangeType: "C", Path: "/home"},
+			{ChangeType: "C", Path: "/home/dev"},
+			{ChangeType: "A", Path: "/home/dev/.bash_history"},
+			{ChangeType: "A", Path: "/home/dev/.local/share"},
+			{ChangeType: "A", Path: "/home/dev/.local/share/fish"},
+			{ChangeType: "A", Path: "/home/dev/.local/share/fish/fish_history"},
+			// 2 real summarized changes: 1 brew package (3 raw files) + 1 /etc file
+			{ChangeType: "A", Path: "/home/linuxbrew/.linuxbrew/Cellar/jq/1.7/bin/jq"},
+			{ChangeType: "A", Path: "/home/linuxbrew/.linuxbrew/Cellar/jq/1.7/README.md"},
+			{ChangeType: "A", Path: "/home/linuxbrew/.linuxbrew/Cellar/jq/1.7/LICENSE"},
+			{ChangeType: "A", Path: "/etc/custom.conf"},
+		}
+
+		rt = &stubRuntime{
+			id:   "docker",
+			name: "Docker",
+			caps: runtime.Capabilities{SupportsDiff: true, SupportsCommit: true},
+			imageDigests: map[string]string{
+				"glovebox:base": "sha256:base",
+			},
+			containerStates: map[string]*runtime.ContainerState{
+				cName: {Exists: true, Running: false, ImageDigest: "sha256:base"},
+			},
+			diffs: map[string][]runtime.FileDiff{
+				cName: rawDiffs,
+			},
+		}
+
+		sec := buildContainerSection(projectDir, nil)
+		var changesItem *ui.StatusItem
+		for i := range sec.Items {
+			if sec.Items[i].Label == "Changes" {
+				changesItem = &sec.Items[i]
+				break
+			}
+		}
+		if changesItem == nil {
+			t.Fatalf("expected Changes item for container with real changes, got items: %+v", sec.Items)
+		}
+		if changesItem.Value != "2 uncommitted" || changesItem.Status != ui.StatusWarning {
+			t.Errorf("got Changes item %+v, want Value=%q Status=StatusWarning", *changesItem, "2 uncommitted")
+		}
+	})
+}

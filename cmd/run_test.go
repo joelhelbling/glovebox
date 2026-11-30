@@ -40,6 +40,233 @@ func TestFilterNoiseWithWorkspacePath(t *testing.T) {
 	}
 }
 
+func TestShellStartupNoiseFiltering(t *testing.T) {
+	cases := []struct {
+		name      string
+		workspace string
+		changes   []string
+	}{
+		{
+			name:      "bash ubuntu and alpine no-op session",
+			workspace: "/demo-proj",
+			changes: []string{
+				"A /demo-proj",
+				"C /home",
+				"C /home/dev",
+				"A /home/dev/.bash_history",
+			},
+		},
+		{
+			name:      "zsh ubuntu no-op session",
+			workspace: "/demo-proj",
+			changes: []string{
+				"A /demo-proj",
+				"C /home",
+				"C /home/dev",
+				"A /home/dev/.zcompdump",
+				"A /home/dev/.zcompdump-glovebox-5.9",
+				"A /home/dev/.zsh_history",
+			},
+		},
+		{
+			name:      "fish ubuntu 4.x no-op session",
+			workspace: "/demo-proj",
+			changes: []string{
+				"A /demo-proj",
+				"C /home",
+				"C /home/dev",
+				"A /home/dev/.cache",
+				"A /home/dev/.cache/fish",
+				"A /home/dev/.cache/fish/generated_completions",
+				"C /home/dev/.local",
+				"A /home/dev/.local/share",
+				"A /home/dev/.local/share/fish",
+				"A /home/dev/.local/share/fish/fish_history",
+			},
+		},
+		{
+			name:      "fish alpine 3.x no-op session",
+			workspace: "/demo-proj",
+			changes: []string{
+				"C /tmp",
+				"A /tmp/fish.dev",
+				"A /tmp/fish.dev/fish_universal_variables.notifier",
+				"C /home",
+				"C /home/dev",
+				"C /home/dev/.config",
+				"C /home/dev/.config/fish",
+				"A /home/dev/.config/fish/functions",
+				"A /home/dev/.config/fish/completions",
+				"A /home/dev/.config/fish/conf.d",
+				"A /home/dev/.config/fish/config.fish",
+				"A /home/dev/.config/fish/fish_variables",
+				"C /home/dev/.local",
+				"A /home/dev/.local/share",
+				"A /home/dev/.local/share/fish",
+				"A /home/dev/.local/share/fish/fish_history",
+				"A /demo-proj",
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := filterNoise(tc.changes, tc.workspace); len(got) != 0 {
+				t.Errorf("filterNoise() = %v, want empty", got)
+			}
+			if got := summarizeChanges(tc.changes, tc.workspace); len(got) != 0 {
+				t.Errorf("summarizeChanges() = %v, want nil/empty", got)
+			}
+		})
+	}
+}
+
+func TestRealChangesStillReportedAlongsideShellNoise(t *testing.T) {
+	t.Run("file added under /etc alongside fish startup noise", func(t *testing.T) {
+		changes := []string{
+			"A /demo-proj",
+			"C /home",
+			"C /home/dev",
+			"C /home/dev/.local",
+			"A /home/dev/.local/share",
+			"A /home/dev/.local/share/fish",
+			"A /home/dev/.local/share/fish/fish_history",
+			"C /etc",
+			"A /etc/myapp.conf",
+		}
+		summary := summarizeChanges(changes, "/demo-proj")
+		if len(summary) == 0 {
+			t.Fatal("expected /etc change to be reported, got empty summary")
+		}
+		found := false
+		for _, s := range summary {
+			if strings.Contains(s, "/etc/myapp.conf") {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("expected summary to mention /etc/myapp.conf, got %v", summary)
+		}
+	})
+
+	t.Run("package install reported alongside apt/dpkg cache noise", func(t *testing.T) {
+		changes := []string{
+			"A /demo-proj",
+			"C /var",
+			"C /var/lib",
+			"C /var/lib/dpkg",
+			"C /var/lib/dpkg/status",
+			"C /var/cache",
+			"A /var/cache/apt/pkgcache.bin",
+			"C /usr",
+			"C /usr/bin",
+			"A /usr/bin/jq",
+		}
+		summary := summarizeChanges(changes, "/demo-proj")
+		found := false
+		for _, s := range summary {
+			if strings.Contains(s, "/usr/bin/jq") {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("expected /usr/bin/jq in summary, got %v", summary)
+		}
+	})
+
+	t.Run("brew install reported as single package summary", func(t *testing.T) {
+		changes := []string{
+			"A /demo-proj",
+			"C /home",
+			"C /home/dev",
+			"A /home/dev/.zcompdump",
+			"A /home/linuxbrew/.linuxbrew/Cellar/ripgrep/14.1.0/bin/rg",
+			"A /home/linuxbrew/.linuxbrew/Cellar/ripgrep/14.1.0/README.md",
+		}
+		summary := summarizeChanges(changes, "/demo-proj")
+		want := []string{"brew install ripgrep"}
+		if !reflect.DeepEqual(summary, want) {
+			t.Errorf("summarizeChanges() = %v, want %v", summary, want)
+		}
+	})
+
+	t.Run("user fish function and non-noise files under .local/share are preserved", func(t *testing.T) {
+		changes := []string{
+			"A /demo-proj",
+			"C /home",
+			"C /home/dev",
+			"C /home/dev/.config",
+			"C /home/dev/.config/fish",
+			"A /home/dev/.config/fish/functions",
+			"A /home/dev/.config/fish/functions/greet.fish",
+			"C /home/dev/.local",
+			"A /home/dev/.local/share",
+			"A /home/dev/.local/share/fish",
+			"A /home/dev/.local/share/fish/fish_history",
+			"A /home/dev/.local/share/myapp",
+			"A /home/dev/.local/share/myapp/data.db",
+		}
+		got := filterNoise(changes, "/demo-proj")
+		var sawFunc, sawApp bool
+		for _, c := range got {
+			if c == "A /home/dev/.config/fish/functions/greet.fish" {
+				sawFunc = true
+			}
+			if c == "A /home/dev/.local/share/myapp/data.db" {
+				sawApp = true
+			}
+		}
+		if !sawFunc {
+			t.Errorf("expected user fish function to be preserved, got %v", got)
+		}
+		if !sawApp {
+			t.Errorf("expected user file under .local/share/myapp to be preserved, got %v", got)
+		}
+	})
+
+	t.Run("run --fresh does not prompt when container only has fish and zsh startup noise", func(t *testing.T) {
+		resetRunGlobals(t)
+		dir := setupProjectDirForRunTest(t)
+		cName := docker.ContainerName(dir)
+		wsPath := "/" + filepath.Base(dir)
+
+		stub := &stubRuntime{
+			id:           "docker",
+			name:         "Docker",
+			caps:         runtime.Capabilities{SupportsDiff: true},
+			imageDigests: map[string]string{"glovebox:base": "sha256:base"},
+			containerStates: map[string]*runtime.ContainerState{
+				cName: {Exists: true, Running: false, ImageDigest: "sha256:base"},
+			},
+			diffs: map[string][]runtime.FileDiff{
+				cName: {
+					{ChangeType: "A", Path: wsPath},
+					{ChangeType: "C", Path: "/home"},
+					{ChangeType: "C", Path: "/home/dev"},
+					{ChangeType: "A", Path: "/home/dev/.zcompdump"},
+					{ChangeType: "A", Path: "/home/dev/.cache"},
+					{ChangeType: "A", Path: "/home/dev/.cache/fish"},
+					{ChangeType: "A", Path: "/home/dev/.cache/fish/generated_completions"},
+					{ChangeType: "C", Path: "/home/dev/.local"},
+					{ChangeType: "A", Path: "/home/dev/.local/share"},
+					{ChangeType: "A", Path: "/home/dev/.local/share/fish"},
+					{ChangeType: "A", Path: "/home/dev/.local/share/fish/fish_history"},
+				},
+			},
+		}
+		rt = stub
+		runFresh = true
+		promptReader = strings.NewReader("") // would fail with ErrAborted if prompted
+
+		if err := runRun(nil, []string{dir}); err != nil {
+			t.Fatalf("expected --fresh to recreate clean container without prompt, got %v", err)
+		}
+		if len(stub.removed) != 1 || len(stub.runCalls) != 1 {
+			t.Errorf("expected remove + recreate, removed=%v runs=%d", stub.removed, len(stub.runCalls))
+		}
+	})
+}
+
 func resetRunGlobals(t *testing.T) {
 	t.Helper()
 	origFresh := runFresh
