@@ -82,21 +82,168 @@ func TestAppleRuntime_parseImageDigest(t *testing.T) {
 	}
 }
 
-func TestAppleRuntime_isAppleNotFound(t *testing.T) {
+func TestAppleRuntime_isAppleImageNotFound(t *testing.T) {
 	tests := []struct {
+		name   string
 		output string
 		want   bool
 	}{
-		{"Error: container not found: glovebox-nope-000", true},
-		{"Error: image not found: glovebox:missing", true},
-		{"NOT FOUND", true},
-		{"Error: connection refused", false},
-		{"", false},
+		{"CLI 1.7.1 image inspect failure", appleImageMissingMsg, true},
+		{"CLI 1.7.1 lowercase", "image not found: glovebox:missing", true},
+		{"CLI 1.7.1 uppercase", "Error: IMAGE NOT FOUND: glovebox:missing", true},
+		{"container missing is not an image failure", appleContainerMissingMsg, false},
+		{"unrelated not found failure", unrelatedNotFoundMsgs[0], false},
+		{"daemon unreachable", "Error: connection refused", false},
+		{"empty output", "", false},
 	}
 	for _, tt := range tests {
-		if got := isAppleNotFound(tt.output); got != tt.want {
-			t.Errorf("isAppleNotFound(%q) = %v, want %v", tt.output, got, tt.want)
+		t.Run(tt.name, func(t *testing.T) {
+			if got := isAppleImageNotFound(tt.output); got != tt.want {
+				t.Errorf("isAppleImageNotFound(%q) = %v, want %v", tt.output, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestAppleRuntime_isAppleContainerNotFound(t *testing.T) {
+	tests := []struct {
+		name   string
+		output string
+		want   bool
+	}{
+		{"CLI 1.7.1 container inspect failure", appleContainerMissingMsg, true},
+		{"CLI 1.7.1 lowercase", "container not found: glovebox-nope-000", true},
+		{"CLI 1.7.1 uppercase", "Error: CONTAINER NOT FOUND: glovebox-nope-000", true},
+		{"image missing is not a container failure", appleImageMissingMsg, false},
+		{"container lookup wording from other subcommands", "container with ID abc123 not found", false},
+		{"unrelated not found failure", unrelatedNotFoundMsgs[4], false},
+		{"daemon unreachable", "Error: connection refused", false},
+		{"empty output", "", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := isAppleContainerNotFound(tt.output); got != tt.want {
+				t.Errorf("isAppleContainerNotFound(%q) = %v, want %v", tt.output, got, tt.want)
+			}
+		})
+	}
+}
+
+// TestAppleRuntime_GetImageDigest_notFoundMatching exercises the classifier through the CLI
+// boundary: only an image-not-found message may become ErrImageNotFound (which callers act on
+// by building), every other failure must surface as an error.
+func TestAppleRuntime_GetImageDigest_notFoundMatching(t *testing.T) {
+	t.Run("real CLI not found message maps to ErrImageNotFound", func(t *testing.T) {
+		withFakeCLI(t, "container", "", appleImageMissingMsg, 1)
+		got, err := NewApple(Stdio{}).GetImageDigest("glovebox:base")
+		if !errors.Is(err, ErrImageNotFound) {
+			t.Errorf("expected ErrImageNotFound, got %v", err)
 		}
+		if got != "" {
+			t.Errorf("expected empty digest, got %q", got)
+		}
+	})
+
+	t.Run("message on stdout maps to ErrImageNotFound", func(t *testing.T) {
+		withFakeCLI(t, "container", appleImageMissingMsg, "", 1)
+		if _, err := NewApple(Stdio{}).GetImageDigest("glovebox:base"); !errors.Is(err, ErrImageNotFound) {
+			t.Errorf("expected ErrImageNotFound, got %v", err)
+		}
+	})
+
+	t.Run("missing container CLI is an error, not a missing image", func(t *testing.T) {
+		withoutCLI(t)
+		_, err := NewApple(Stdio{}).GetImageDigest("glovebox:base")
+		if err == nil {
+			t.Fatal("expected an error, got nil")
+		}
+		if errors.Is(err, ErrImageNotFound) {
+			t.Errorf("a missing CLI must not report ErrImageNotFound: %v", err)
+		}
+	})
+
+	for _, msg := range unrelatedNotFoundMsgs {
+		t.Run("unrelated failure is returned as an error: "+msg, func(t *testing.T) {
+			withFakeCLI(t, "container", "", msg, 1)
+			_, err := NewApple(Stdio{}).GetImageDigest("glovebox:base")
+			if err == nil {
+				t.Fatal("expected an error, got nil")
+			}
+			if errors.Is(err, ErrImageNotFound) {
+				t.Errorf("must not report ErrImageNotFound for %q", msg)
+			}
+			if !strings.Contains(err.Error(), msg) {
+				t.Errorf("expected CLI message in error, got %v", err)
+			}
+		})
+	}
+}
+
+// TestAppleRuntime_InspectContainer_notFoundMatching exercises the container classifier
+// through the CLI boundary: only a container-not-found message may report Exists:false with
+// no error (callers then create the container); any other failure must be returned.
+func TestAppleRuntime_InspectContainer_notFoundMatching(t *testing.T) {
+	t.Run("real CLI not found message reports missing container", func(t *testing.T) {
+		withFakeCLI(t, "container", "", appleContainerMissingMsg, 1)
+		st, err := NewApple(Stdio{}).InspectContainer("glovebox-nope-000")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if st == nil || st.Exists {
+			t.Errorf("expected Exists=false, got %+v", st)
+		}
+	})
+
+	t.Run("older CLI exiting 0 with empty array reports missing container", func(t *testing.T) {
+		withFakeCLI(t, "container", "[]", "", 0)
+		st, err := NewApple(Stdio{}).InspectContainer("glovebox-nope-000")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if st == nil || st.Exists {
+			t.Errorf("expected Exists=false, got %+v", st)
+		}
+	})
+
+	t.Run("message on stdout reports missing container", func(t *testing.T) {
+		withFakeCLI(t, "container", appleContainerMissingMsg, "", 1)
+		st, err := NewApple(Stdio{}).InspectContainer("glovebox-nope-000")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if st == nil || st.Exists {
+			t.Errorf("expected Exists=false, got %+v", st)
+		}
+	})
+
+	t.Run("missing container CLI is an error, not a missing container", func(t *testing.T) {
+		withoutCLI(t)
+		st, err := NewApple(Stdio{}).InspectContainer("glovebox-nope-000")
+		if err == nil {
+			t.Fatalf("expected an error, got nil (state=%+v)", st)
+		}
+		if errors.Is(err, ErrImageNotFound) {
+			t.Errorf("unexpected ErrImageNotFound: %v", err)
+		}
+		if st != nil {
+			t.Errorf("expected no container state, got %+v", st)
+		}
+	})
+
+	for _, msg := range append(append([]string{}, unrelatedNotFoundMsgs...), appleImageMissingMsg) {
+		t.Run("unrelated failure is returned as an error: "+msg, func(t *testing.T) {
+			withFakeCLI(t, "container", "", msg, 1)
+			st, err := NewApple(Stdio{}).InspectContainer("glovebox-nope-000")
+			if err == nil {
+				t.Fatalf("expected an error, got nil (state=%+v)", st)
+			}
+			if st != nil {
+				t.Errorf("expected no container state for a failed inspect, got %+v", st)
+			}
+			if !strings.Contains(err.Error(), msg) {
+				t.Errorf("expected CLI message in error, got %v", err)
+			}
+		})
 	}
 }
 

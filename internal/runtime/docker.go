@@ -52,13 +52,23 @@ func (d *DockerRuntime) GetImageDigest(name string) (string, error) {
 	return digest, nil
 }
 
+// isDockerImageNotFound reports whether the output of `docker image inspect` says the
+// image itself is missing. Real Docker messages are
+// "Error response from daemon: No such image: <name>" (image inspect) and
+// "error: no such object: <name>" (generic inspect).
+//
+// A bare "not found" is deliberately not matched: it also appears in unrelated failures
+// that would otherwise be turned into ErrImageNotFound, which callers interpret as
+// "build the image".
 func isDockerImageNotFound(output string) bool {
 	lower := strings.ToLower(output)
 	return strings.Contains(lower, "no such image") ||
-		strings.Contains(lower, "no such object") ||
-		strings.Contains(lower, "not found")
+		strings.Contains(lower, "no such object")
 }
 
+// isDockerContainerNotFound reports whether the output of `docker container inspect` says
+// the container itself is missing ("Error response from daemon: No such container: <name>"
+// or "error: no such object: <name>"). A bare "not found" is not matched.
 func isDockerContainerNotFound(output string) bool {
 	lower := strings.ToLower(output)
 	return strings.Contains(lower, "no such container") ||

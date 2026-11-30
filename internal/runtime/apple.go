@@ -37,7 +37,7 @@ func (a *AppleRuntime) GetImageDigest(name string) (string, error) {
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
 		msg := strings.TrimSpace(stderr.String())
-		if isAppleNotFound(msg) || isAppleNotFound(stdout.String()) {
+		if isAppleImageNotFound(msg) || isAppleImageNotFound(stdout.String()) {
 			return "", fmt.Errorf("%w: %s", ErrImageNotFound, name)
 		}
 		if msg != "" {
@@ -48,8 +48,26 @@ func (a *AppleRuntime) GetImageDigest(name string) (string, error) {
 	return parseImageDigest(stdout.Bytes(), name)
 }
 
-func isAppleNotFound(output string) bool {
-	return strings.Contains(strings.ToLower(output), "not found")
+// isAppleImageNotFound reports whether the output of `container image inspect` says the
+// image itself is missing. Apple container CLI (1.7.1) fails with
+// "Error: image not found: <name>".
+//
+// Only that phrase is matched. Broader matches such as a bare "not found" would turn
+// unrelated failures (missing binary, missing volume/network, DNS lookup failures) into
+// ErrImageNotFound, which callers interpret as "build the image".
+func isAppleImageNotFound(output string) bool {
+	return strings.Contains(strings.ToLower(output), "image not found")
+}
+
+// isAppleContainerNotFound reports whether the output of `container inspect` says the
+// container itself is missing. Apple container CLI (1.7.1) fails with
+// "Error: container not found: <name>".
+//
+// Only that phrase is matched. Broader matches such as a bare "not found" would turn
+// unrelated failures into "the container does not exist", which callers interpret as
+// "create the container".
+func isAppleContainerNotFound(output string) bool {
+	return strings.Contains(strings.ToLower(output), "container not found")
 }
 
 // parseImageDigest extracts the image digest from `container image inspect` JSON output.
@@ -213,7 +231,7 @@ func (a *AppleRuntime) InspectContainer(name string) (*ContainerState, error) {
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
 		msg := strings.TrimSpace(stderr.String())
-		if isAppleNotFound(msg) || isAppleNotFound(stdout.String()) {
+		if isAppleContainerNotFound(msg) || isAppleContainerNotFound(stdout.String()) {
 			return &ContainerState{Exists: false}, nil
 		}
 		if msg != "" {
