@@ -281,3 +281,51 @@ func TestDockerRuntime_normalizeExitError(t *testing.T) {
 		}
 	})
 }
+
+func TestDockerRuntime_parseContainerListOutput(t *testing.T) {
+	t.Run("running and stopped containers", func(t *testing.T) {
+		output := strings.Join([]string{
+			"glovebox-app-12345678\tglovebox:base\trunning",
+			"glovebox-web-87654321\tglovebox:web-87654321\texited",
+			"glovebox-api-abcdef01\tglovebox:base\tRunning",
+			"glovebox-paused-11111111\tglovebox:base\tpaused",
+			"glovebox-created-22222222\tglovebox:base\tcreated",
+		}, "\n") + "\n"
+
+		got := parseContainerListOutput(output)
+		want := []ContainerInfo{
+			{Name: "glovebox-app-12345678", Image: "glovebox:base", Status: "running"},
+			{Name: "glovebox-web-87654321", Image: "glovebox:web-87654321", Status: "stopped"},
+			{Name: "glovebox-api-abcdef01", Image: "glovebox:base", Status: "running"},
+			{Name: "glovebox-paused-11111111", Image: "glovebox:base", Status: "stopped"},
+			{Name: "glovebox-created-22222222", Image: "glovebox:base", Status: "stopped"},
+		}
+		if len(got) != len(want) {
+			t.Fatalf("parseContainerListOutput() len = %d, want %d: %+v", len(got), len(want), got)
+		}
+		for i := range want {
+			if got[i] != want[i] {
+				t.Errorf("item[%d] = %+v, want %+v", i, got[i], want[i])
+			}
+		}
+	})
+
+	t.Run("empty and blank lines", func(t *testing.T) {
+		got := parseContainerListOutput("\n   \n")
+		if len(got) != 0 {
+			t.Errorf("expected empty slice, got %+v", got)
+		}
+	})
+
+	t.Run("missing state defaults to stopped and malformed lines skipped", func(t *testing.T) {
+		output := "malformed-line\nglovebox-legacy-1234\tglovebox:base\n"
+		got := parseContainerListOutput(output)
+		if len(got) != 1 {
+			t.Fatalf("expected 1 container, got %+v", got)
+		}
+		want := ContainerInfo{Name: "glovebox-legacy-1234", Image: "glovebox:base", Status: "stopped"}
+		if got[0] != want {
+			t.Errorf("got %+v, want %+v", got[0], want)
+		}
+	})
+}

@@ -40,6 +40,7 @@ type Runtime interface {
 	RunInteractive(cfg RunConfig) error
 	StartInteractive(name string) error
 	Attach(name, workspacePath, shell string) error
+	StopContainer(name string) error
 	RemoveContainer(name string) error
 	ForceRemoveContainer(name string) error
 	ListContainers(filterName string, all bool) ([]ContainerInfo, error)
@@ -76,8 +77,9 @@ type RunConfig struct {
 
 // ContainerInfo represents a container returned by list operations.
 type ContainerInfo struct {
-	Name  string
-	Image string
+	Name   string
+	Image  string
+	Status string // "running" or "stopped"
 }
 
 // FileDiff represents a single filesystem change in a container.

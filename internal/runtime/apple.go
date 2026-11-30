@@ -108,8 +108,12 @@ func (a *AppleRuntime) RemoveImage(name string) error {
 }
 
 // appleImageEntry represents a single entry from `container image ls --format json`.
+// Supports both Apple Containers CLI 1.x (configuration.name) and legacy pre-1.0 (reference).
 type appleImageEntry struct {
-	Reference string `json:"reference"`
+	Reference     string `json:"reference"`
+	Configuration struct {
+		Name string `json:"name"`
+	} `json:"configuration"`
 }
 
 func (a *AppleRuntime) ListImages(filterRef string) ([]string, error) {
@@ -119,6 +123,10 @@ func (a *AppleRuntime) ListImages(filterRef string) ([]string, error) {
 		return nil, err
 	}
 
+	return parseImageListJSON(output, filterRef)
+}
+
+func parseImageListJSON(output []byte, filterRef string) ([]string, error) {
 	var allImages []appleImageEntry
 	if err := json.Unmarshal(output, &allImages); err != nil {
 		return nil, fmt.Errorf("failed to parse image list: %w", err)
@@ -126,8 +134,15 @@ func (a *AppleRuntime) ListImages(filterRef string) ([]string, error) {
 
 	var images []string
 	for _, img := range allImages {
+		ref := img.Configuration.Name
+		if ref == "" {
+			ref = img.Reference
+		}
+		if ref == "" {
+			continue
+		}
 		// Strip "docker.io/library/" prefix for matching against short names
-		name := stripDockerHubPrefix(img.Reference)
+		name := stripDockerHubPrefix(ref)
 		if matchesFilter(name, filterRef) {
 			images = append(images, name)
 		}
@@ -325,6 +340,20 @@ func (a *AppleRuntime) Attach(name, workspacePath, shell string) error {
 	return a.normalizeExitError(cmd.Run())
 }
 
+func (a *AppleRuntime) StopContainer(name string) error {
+	cmd := exec.Command("container", "stop", name)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		msg := strings.TrimSpace(stderr.String())
+		if msg != "" {
+			return fmt.Errorf("stopping container %s: %w: %s", name, err, msg)
+		}
+		return fmt.Errorf("stopping container %s: %w", name, err)
+	}
+	return nil
+}
+
 func (a *AppleRuntime) RemoveContainer(name string) error {
 	return exec.Command("container", "rm", name).Run()
 }
@@ -335,6 +364,7 @@ func (a *AppleRuntime) ForceRemoveContainer(name string) error {
 
 // appleContainerEntry represents a single entry from `container ls --format json`.
 type appleContainerEntry struct {
+	Status        json.RawMessage `json:"status"`
 	Configuration struct {
 		ID    string `json:"id"`
 		Image struct {
@@ -355,6 +385,10 @@ func (a *AppleRuntime) ListContainers(filterName string, all bool) ([]ContainerI
 		return nil, err
 	}
 
+	return parseContainerListJSON(output, filterName, all)
+}
+
+func parseContainerListJSON(output []byte, filterName string, all bool) ([]ContainerInfo, error) {
 	var allContainers []appleContainerEntry
 	if err := json.Unmarshal(output, &allContainers); err != nil {
 		return nil, fmt.Errorf("failed to parse container list: %w", err)
@@ -363,9 +397,20 @@ func (a *AppleRuntime) ListContainers(filterName string, all bool) ([]ContainerI
 	var containers []ContainerInfo
 	for _, c := range allContainers {
 		name := c.Configuration.ID
-		image := c.Configuration.Image.Reference
+		image := stripDockerHubPrefix(c.Configuration.Image.Reference)
+		status := "stopped"
+		if parseContainerStatus(c.Status) {
+			status = "running"
+		}
+		if !all && status != "running" {
+			continue
+		}
 		if filterName == "" || strings.Contains(name, filterName) {
-			containers = append(containers, ContainerInfo{Name: name, Image: image})
+			containers = append(containers, ContainerInfo{
+				Name:   name,
+				Image:  image,
+				Status: status,
+			})
 		}
 	}
 	return containers, nil

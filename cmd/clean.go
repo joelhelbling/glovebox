@@ -68,7 +68,7 @@ func runClean(cmd *cobra.Command, args []string) error {
 		for _, c := range runningContainers {
 			fmt.Printf("  - %s (image: %s)\n", c.name, c.image)
 		}
-		fmt.Println("\nPlease exit the running container(s) first.")
+		fmt.Println("\nPlease exit the running container(s) or run 'glovebox stop' first.")
 		return fmt.Errorf("running containers detected")
 	}
 

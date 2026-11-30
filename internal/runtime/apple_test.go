@@ -372,3 +372,149 @@ func TestMatchesFilter(t *testing.T) {
 		})
 	}
 }
+
+func TestAppleRuntime_parseContainerListJSON(t *testing.T) {
+	raw := `[
+		{
+			"status": {"state": "running"},
+			"configuration": {
+				"id": "glovebox-app-12345678",
+				"image": {"reference": "docker.io/library/glovebox:base"}
+			}
+		},
+		{
+			"status": {"state": "stopped"},
+			"configuration": {
+				"id": "glovebox-web-87654321",
+				"image": {"reference": "docker.io/library/glovebox:web-87654321"}
+			}
+		},
+		{
+			"status": "running",
+			"configuration": {
+				"id": "glovebox-legacy-run",
+				"image": {"reference": "glovebox:legacy"}
+			}
+		},
+		{
+			"status": "stopped",
+			"configuration": {
+				"id": "other-container",
+				"image": {"reference": "docker.io/library/ubuntu:latest"}
+			}
+		}
+	]`
+
+	t.Run("all=true with no filter returns all with normalized images", func(t *testing.T) {
+		got, err := parseContainerListJSON([]byte(raw), "", true)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		want := []ContainerInfo{
+			{Name: "glovebox-app-12345678", Image: "glovebox:base", Status: "running"},
+			{Name: "glovebox-web-87654321", Image: "glovebox:web-87654321", Status: "stopped"},
+			{Name: "glovebox-legacy-run", Image: "glovebox:legacy", Status: "running"},
+			{Name: "other-container", Image: "ubuntu:latest", Status: "stopped"},
+		}
+		if len(got) != len(want) {
+			t.Fatalf("len = %d, want %d: %+v", len(got), len(want), got)
+		}
+		for i := range want {
+			if got[i] != want[i] {
+				t.Errorf("item[%d] = %+v, want %+v", i, got[i], want[i])
+			}
+		}
+	})
+
+	t.Run("all=false excludes stopped containers", func(t *testing.T) {
+		got, err := parseContainerListJSON([]byte(raw), "", false)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		want := []ContainerInfo{
+			{Name: "glovebox-app-12345678", Image: "glovebox:base", Status: "running"},
+			{Name: "glovebox-legacy-run", Image: "glovebox:legacy", Status: "running"},
+		}
+		if len(got) != len(want) {
+			t.Fatalf("len = %d, want %d: %+v", len(got), len(want), got)
+		}
+		for i := range want {
+			if got[i] != want[i] {
+				t.Errorf("item[%d] = %+v, want %+v", i, got[i], want[i])
+			}
+		}
+	})
+
+	t.Run("filterName filters by container name", func(t *testing.T) {
+		got, err := parseContainerListJSON([]byte(raw), "glovebox-", true)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(got) != 3 {
+			t.Fatalf("expected 3 glovebox containers, got %d: %+v", len(got), got)
+		}
+		for _, c := range got {
+			if !strings.HasPrefix(c.Name, "glovebox-") {
+				t.Errorf("unexpected container %+v", c)
+			}
+		}
+	})
+
+	t.Run("empty array returns empty slice", func(t *testing.T) {
+		got, err := parseContainerListJSON([]byte(`[]`), "", true)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(got) != 0 {
+			t.Errorf("expected empty slice, got %+v", got)
+		}
+	})
+
+	t.Run("invalid JSON returns error", func(t *testing.T) {
+		if _, err := parseContainerListJSON([]byte(`not-json`), "", true); err == nil {
+			t.Error("expected error for invalid JSON")
+		}
+	})
+}
+
+func TestAppleRuntime_parseImageListJSON(t *testing.T) {
+	raw := `[
+		{"configuration": {"name": "docker.io/library/glovebox:base"}},
+		{"configuration": {"name": "docker.io/library/glovebox:app-12345678"}},
+		{"reference": "docker.io/library/glovebox:legacy"},
+		{"configuration": {"name": "docker.io/library/ubuntu:24.04"}},
+		{"configuration": {"name": "ghcr.io/apple/containerization/vminit:0.29.0"}}
+	]`
+
+	t.Run("filters glovebox images across 1.x and legacy schemas", func(t *testing.T) {
+		got, err := parseImageListJSON([]byte(raw), "glovebox:*")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		want := []string{"glovebox:base", "glovebox:app-12345678", "glovebox:legacy"}
+		if len(got) != len(want) {
+			t.Fatalf("len = %d, want %d: %v", len(got), len(want), got)
+		}
+		for i := range want {
+			if got[i] != want[i] {
+				t.Errorf("got[%d] = %q, want %q", i, got[i], want[i])
+			}
+		}
+	})
+
+	t.Run("empty filter returns all normalized images", func(t *testing.T) {
+		got, err := parseImageListJSON([]byte(raw), "")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(got) != 5 {
+			t.Fatalf("expected 5 images, got %d: %v", len(got), got)
+		}
+	})
+
+	t.Run("invalid JSON returns error", func(t *testing.T) {
+		if _, err := parseImageListJSON([]byte(`{bad`), "glovebox:*"); err == nil {
+			t.Error("expected error for invalid JSON")
+		}
+	})
+}
