@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -768,7 +769,7 @@ exit 0`
 		withFakeCLIScript(t, "container", buildCLI)
 
 		var stdout, build, stderr bytes.Buffer
-		err := NewApple(Stdio{Stdout: &stdout, Stderr: &stderr, Build: &build}).
+		err := NewApple(Stdio{Stdout: &stdout, Stderr: &stderr, Build: fixedBuild(&build)}).
 			BuildImage("/tmp/Dockerfile", "/ctx", "glovebox:base")
 		if err != nil {
 			t.Fatalf("BuildImage: %v", err)
@@ -807,7 +808,7 @@ esac
 exit 0`)
 
 		var stdout, build bytes.Buffer
-		rt := NewApple(Stdio{Stdout: &stdout, Stderr: &bytes.Buffer{}, Build: &build})
+		rt := NewApple(Stdio{Stdout: &stdout, Stderr: &bytes.Buffer{}, Build: fixedBuild(&build)})
 
 		if err := rt.ExecCommand("glovebox-app-12345678", "/app", []string{"make"}); err != nil {
 			t.Fatalf("ExecCommand: %v", err)
@@ -1093,6 +1094,37 @@ exit 0`, capturedPayload, capturedHostEnv, capturedPT))
 					t.Errorf("container CLI should not have been invoked")
 				}
 			})
+		}
+	})
+}
+
+// TestAppleRuntime_BuildImage_ExecGetsARealFile is the Apple Containers side of the same property
+// TestDockerRuntime_BuildImage_ExecGetsARealFile pins: `container build` has to receive the caller's own
+// file, not a writer glovebox sits in front of, or exec turns its stdout into a pipe.
+func TestAppleRuntime_BuildImage_ExecGetsARealFile(t *testing.T) {
+	withFakeCLIScript(t, "container", fdReportingBuildCLI(`builder) exit 0;;`))
+	stdout := openTestStream(t, "stdout.log")
+	build := openTestStream(t, "build.log")
+
+	t.Run("with no Build, the build writes to Stdout itself", func(t *testing.T) {
+		if err := NewApple(Stdio{Stdout: stdout, Stderr: os.Stderr}).BuildImage("/tmp/Dockerfile", "/ctx", "glovebox:base"); err != nil {
+			t.Fatalf("BuildImage: %v", err)
+		}
+		if got := readFileStream(t, stdout); got != stdout.Name() {
+			t.Errorf("the container CLI's stdout was %q, want %q", got, stdout.Name())
+		}
+		if got := readFileStream(t, build); got != "" {
+			t.Errorf("Stdio.Build received %q, want nothing", got)
+		}
+	})
+
+	t.Run("with a Build, the build writes to the file Build resolves to", func(t *testing.T) {
+		if err := NewApple(Stdio{Stdout: stdout, Stderr: os.Stderr, Build: func() io.Writer { return build }}).
+			BuildImage("/tmp/Dockerfile", "/ctx", "glovebox:base"); err != nil {
+			t.Fatalf("BuildImage: %v", err)
+		}
+		if got := readFileStream(t, build); got != build.Name() {
+			t.Errorf("the container CLI's stdout was %q, want %q", got, build.Name())
 		}
 	})
 }

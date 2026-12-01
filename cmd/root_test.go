@@ -28,11 +28,23 @@ func TestRuntimeStdioBuildStreamFollowsChatterMode(t *testing.T) {
 		t.Error("runtimeStdio must pass os.Stderr through")
 	}
 
+	// What Build resolves to has to be the process stream itself: os/exec gives a child a pipe for any
+	// stdout that is not an *os.File, so a wrapper here would take the container CLI's builder off the
+	// terminal.
+	chatterToStderr = false
+	if got := stdio.Build(); got != io.Writer(os.Stdout) {
+		t.Errorf("outside command mode Build() = %T, want os.Stdout itself", got)
+	}
+	chatterToStderr = true
+	if got := stdio.Build(); got != io.Writer(os.Stderr) {
+		t.Errorf("in command mode Build() = %T, want os.Stderr itself", got)
+	}
+
 	// One Stdio value, built before either mode was set, used in both: the destination is decided at
-	// write time.
+	// build time, per build.
 	chatterToStderr = false
 	stdout, stderr, err := captureRunStreams(t, func() error {
-		_, err := io.WriteString(stdio.Build, "build log\n")
+		_, err := io.WriteString(stdio.Build(), "build log\n")
 		return err
 	})
 	if err != nil {
@@ -44,7 +56,7 @@ func TestRuntimeStdioBuildStreamFollowsChatterMode(t *testing.T) {
 
 	chatterToStderr = true
 	stdout, stderr, err = captureRunStreams(t, func() error {
-		_, err := io.WriteString(stdio.Build, "build log\n")
+		_, err := io.WriteString(stdio.Build(), "build log\n")
 		return err
 	})
 	if err != nil {

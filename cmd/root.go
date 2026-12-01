@@ -3,6 +3,7 @@ package cmd
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 
@@ -40,24 +41,24 @@ func effectiveRuntimeOverride() string {
 	return strings.TrimSpace(os.Getenv("GLOVEBOX_RUNTIME"))
 }
 
-// chatterStream hands the container runtime a stream for image-build output without capturing a
-// fixed one: it resolves the destination on every write, so the stream a runtime was created with
-// keeps following chatterToStderr even if the process later runs a different kind of command.
-type chatterStream struct{}
-
-func (chatterStream) Write(p []byte) (int, error) {
-	return chatterWriter().Write(p)
+// chatterBuildOutput resolves the stream image-build output belongs on at the moment a build starts:
+// glovebox's chatter stream, because an auto-built image's log is glovebox's commentary, not the output of
+// a command that owns stdout. It is a function rather than a writer so the runtime can hand the container
+// CLI a real process file - os.Stdout or os.Stderr - instead of a wrapper, which would make os/exec give
+// the builder a pipe instead of the terminal fd.
+func chatterBuildOutput() io.Writer {
+	return chatterWriter()
 }
 
 // runtimeStdio builds the stdio the container runtime is created with. Stdin/Stdout/Stderr are the
-// process streams; Build is glovebox's chatter stream, because an auto-built image's log is
-// glovebox's commentary, not the output of a command that owns stdout.
+// process streams; Build resolves to glovebox's chatter stream on every build, so it keeps following
+// chatterToStderr even if the process later runs a different kind of command.
 func runtimeStdio() runtime.Stdio {
 	return runtime.Stdio{
 		Stdin:  os.Stdin,
 		Stdout: os.Stdout,
 		Stderr: os.Stderr,
-		Build:  chatterStream{},
+		Build:  chatterBuildOutput,
 	}
 }
 

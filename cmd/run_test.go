@@ -18,6 +18,7 @@ import (
 	"github.com/joelhelbling/glovebox/internal/digest"
 	"github.com/joelhelbling/glovebox/internal/docker"
 	"github.com/joelhelbling/glovebox/internal/generator"
+	"github.com/joelhelbling/glovebox/internal/mod"
 	"github.com/joelhelbling/glovebox/internal/profile"
 	"github.com/joelhelbling/glovebox/internal/runtime"
 	"github.com/joelhelbling/glovebox/internal/ui"
@@ -2586,6 +2587,35 @@ func TestChatterColourShapes(t *testing.T) {
 			t.Error("a genuinely Printf-shaped site has been switched to the Println shape")
 		}
 	})
+
+	// The auto-build notice in determineImage is a whole line that was fmt.Println before the chatter
+	// helpers existed.
+	t.Run("whole-line base image auto-build notice closes the colour before the newline", func(t *testing.T) {
+		resetRunGlobals(t)
+		dir := setupProjectDirForRunTest(t) // HOME with a global profile, so no first-run wizard
+
+		stub := newCommandStubForRunTest(dir, &runtime.ContainerState{Exists: false})
+		stub.imageDigests = map[string]string{} // glovebox:base missing -> auto-build
+		stub.afterBuildDigest = map[string]string{"glovebox:base": "sha256:base-built"}
+		rt = stub
+		forceColourForTest(t)
+
+		stdout, stderr, err := captureRunStreams(t, func() error {
+			return executeRunArgs(t, dir)
+		})
+		if err != nil {
+			t.Fatalf("run: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
+		}
+
+		const want = "\x1b[33mBase image glovebox:base not found. Building...\x1b[0m\n"
+		if !strings.Contains(stdout, want) {
+			t.Errorf("stdout does not contain %q (reset before the newline), got:\n%q", want, stdout)
+		}
+		const wrong = "\x1b[33mBase image glovebox:base not found. Building...\n\x1b[0m"
+		if strings.Contains(stdout, wrong) {
+			t.Error("this site has gone back to a Printf-shaped chatter call; the reset must close the line")
+		}
+	})
 }
 
 // countingPromptReader records how many bytes an interactive prompt read from it, so a test can
@@ -2886,5 +2916,457 @@ func TestRunValidatesEnvValuesBeforeTouchingContainer(t *testing.T) {
 		if got := stub.runCalls[0].Env["BIG"]; got != oversized {
 			t.Errorf("RunConfig.Env[BIG] = %q..., want the value delivered unchanged", got[:min(len(got), 32)])
 		}
+	})
+}
+
+// firstRunWizardCategories returns the mod categories 'glovebox init --base' walks for the given OS,
+// in the same order interactiveModSelection shows them, skipping the ones it prints no menu for.
+func firstRunWizardCategories(t *testing.T, selectedOS string) []string {
+	t.Helper()
+	modsByCategory, err := mod.ListAll()
+	if err != nil {
+		t.Fatalf("mod.ListAll(): %v", err)
+	}
+
+	categoryOrder := []string{"shells", "editors", "tools", "languages", "ai"}
+	categoryRank := make(map[string]int, len(categoryOrder))
+	for i, cat := range categoryOrder {
+		categoryRank[cat] = i
+	}
+
+	var categories []string
+	for cat := range modsByCategory {
+		if cat == "os" || cat == "core" {
+			continue
+		}
+		if len(filterCompatibleMods(modsByCategory[cat], selectedOS)) == 0 {
+			continue
+		}
+		categories = append(categories, cat)
+	}
+	sort.Slice(categories, func(i, j int) bool {
+		rankI, knownI := categoryRank[categories[i]]
+		rankJ, knownJ := categoryRank[categories[j]]
+		if knownI && knownJ {
+			return rankI < rankJ
+		}
+		if knownI {
+			return true
+		}
+		if knownJ {
+			return false
+		}
+		return categories[i] < categories[j]
+	})
+	return categories
+}
+
+// firstRunWizardInput answers the first-run base-profile wizard the way an interactive user does:
+// accept the handoff, take the first OS (ubuntu), walk every mod category in menu order answering
+// 'none' except the AI category (which picks aiModID), then answer the suggested_env question. It
+// mirrors the menu instead of hard-coding line counts, so adding a mod cannot desynchronise it.
+func firstRunWizardInput(t *testing.T, accept, aiModID, passthroughAnswer string) string {
+	t.Helper()
+
+	aiAnswer := "none"
+	if aiModID != "" {
+		modsByCategory, err := mod.ListAll()
+		if err != nil {
+			t.Fatalf("mod.ListAll(): %v", err)
+		}
+		compatible := filterCompatibleMods(modsByCategory["ai"], "ubuntu")
+		sort.Strings(compatible)
+		found := false
+		for i, id := range compatible {
+			if id == aiModID {
+				aiAnswer = fmt.Sprintf("%d", i+1)
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("%s is not offered in the ubuntu AI menu (%v)", aiModID, compatible)
+		}
+	}
+
+	var b strings.Builder
+	b.WriteString(accept + "\n") // "Run 'glovebox init --base' now ... ? [Y/n]"
+	b.WriteString("1\n")         // OS menu: ubuntu
+	for _, cat := range firstRunWizardCategories(t, "ubuntu") {
+		if cat == "ai" {
+			b.WriteString(aiAnswer + "\n")
+			continue
+		}
+		b.WriteString("none\n")
+	}
+	b.WriteString(passthroughAnswer + "\n") // "Pass ANTHROPIC_API_KEY through from host ... ? [y/N]"
+	return b.String()
+}
+
+// TestRunFirstRunWizardPassthroughEnvReachesContainer pins the first-run handoff end to end: on a
+// machine with no ~/.glovebox/profile.yaml and no glovebox:base, 'glovebox run' asks the wizard,
+// the wizard writes the global profile - including the passthrough_env the user just said yes to -
+// and the container THIS run creates must carry those names in its env list, in the label the
+// runtime records, and in the banner. Resolving the run environment before determineImage instead of
+// after it silently delivers none of that, and the container is out of date the moment it is created.
+func TestRunFirstRunWizardPassthroughEnvReachesContainer(t *testing.T) {
+	const hostVar = "ANTHROPIC_API_KEY"
+	const hostValue = "RV34-HOST-KEY"
+
+	// A HOME with no base profile and a directory with no project profile: the state that offers the
+	// first-run wizard.
+	firstRunProjectDir := func(t *testing.T) string {
+		t.Helper()
+		t.Setenv("HOME", t.TempDir())
+		dir := filepath.Join(t.TempDir(), "demo-proj")
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		return dir
+	}
+
+	assertWizardEnvDelivered := func(t *testing.T, stub *commandStubRuntime, stdout, stderr string, wantRemove bool) {
+		t.Helper()
+
+		gp, err := profile.LoadGlobal()
+		if err != nil || gp == nil {
+			t.Fatalf("expected the wizard to write ~/.glovebox/profile.yaml, got (%v, %v)", gp, err)
+		}
+		if !reflect.DeepEqual(gp.PassthroughEnv, []string{hostVar}) {
+			t.Errorf("wizard profile passthrough_env = %v, want [%s]", gp.PassthroughEnv, hostVar)
+		}
+
+		if len(stub.buildCalls) != 1 || stub.buildCalls[0] != "glovebox:base" {
+			t.Fatalf("expected the wizard's base image to be built once, got %v", stub.buildCalls)
+		}
+		if len(stub.runCalls) != 1 {
+			t.Fatalf("expected exactly one container created by this run, got %d", len(stub.runCalls))
+		}
+
+		cfg := stub.runCalls[0]
+		if cfg.Remove != wantRemove {
+			t.Errorf("RunConfig.Remove = %v, want %v", cfg.Remove, wantRemove)
+		}
+		if !reflect.DeepEqual(cfg.PassthroughEnv, []string{hostVar}) {
+			t.Errorf("RunConfig.PassthroughEnv = %v, want [%s]: the name the wizard just asked about must reach the container it creates", cfg.PassthroughEnv, hostVar)
+		}
+		if _, inEnv := cfg.Env[hostVar]; inEnv {
+			t.Errorf("host passthrough %s must travel name-only, but it was put in RunConfig.Env: %v", hostVar, cfg.Env)
+		}
+		if got := cfg.Labels[runtime.PassthroughEnvLabel]; got != hostVar {
+			t.Errorf("%s label = %q, want %q", runtime.PassthroughEnvLabel, got, hostVar)
+		}
+
+		if !strings.Contains(stdout, hostVar+" (host)") {
+			t.Errorf("expected the banner to name %s (host), got stdout:\n%s", hostVar, stdout)
+		}
+		if strings.Contains(stdout, hostValue) || strings.Contains(stderr, hostValue) {
+			t.Errorf("the banner must name variables, never values (found %q)", hostValue)
+		}
+	}
+
+	t.Run("the persistent container a first run creates gets the wizard's passthrough name", func(t *testing.T) {
+		resetRunGlobals(t)
+		resetInitGlobals(t)
+		dir := firstRunProjectDir(t)
+		t.Setenv(hostVar, hostValue)
+
+		stub := newCommandStubForRunTest(dir, &runtime.ContainerState{Exists: false})
+		stub.imageDigests = map[string]string{} // no glovebox:base yet, so the wizard is reached
+		stub.afterBuildDigest = map[string]string{"glovebox:base": "sha256:base-built"}
+		rt = stub
+		promptReader = strings.NewReader(firstRunWizardInput(t, "y", "ai/claude-code", "y"))
+
+		stdout, stderr, err := captureRunStreams(t, func() error {
+			return executeRunArgs(t, dir)
+		})
+		if err != nil {
+			t.Fatalf("run: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
+		}
+		assertWizardEnvDelivered(t, stub, stdout, stderr, false)
+	})
+
+	t.Run("--rm on a first run gets it too", func(t *testing.T) {
+		resetRunGlobals(t)
+		resetInitGlobals(t)
+		dir := firstRunProjectDir(t)
+		t.Setenv(hostVar, hostValue)
+
+		stub := newCommandStubForRunTest(dir, &runtime.ContainerState{Exists: false})
+		stub.imageDigests = map[string]string{}
+		stub.afterBuildDigest = map[string]string{"glovebox:base": "sha256:base-built"}
+		rt = stub
+		promptReader = strings.NewReader(firstRunWizardInput(t, "y", "ai/claude-code", "y"))
+
+		stdout, stderr, err := captureRunStreams(t, func() error {
+			return executeRunArgs(t, "--rm", dir)
+		})
+		if err != nil {
+			t.Fatalf("--rm run: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
+		}
+		assertWizardEnvDelivered(t, stub, stdout, stderr, true)
+	})
+
+	t.Run("answering the suggested_env question no keeps the name out of the container", func(t *testing.T) {
+		resetRunGlobals(t)
+		resetInitGlobals(t)
+		dir := firstRunProjectDir(t)
+		t.Setenv(hostVar, hostValue)
+
+		stub := newCommandStubForRunTest(dir, &runtime.ContainerState{Exists: false})
+		stub.imageDigests = map[string]string{}
+		stub.afterBuildDigest = map[string]string{"glovebox:base": "sha256:base-built"}
+		rt = stub
+		promptReader = strings.NewReader(firstRunWizardInput(t, "y", "ai/claude-code", "n"))
+
+		stdout, stderr, err := captureRunStreams(t, func() error {
+			return executeRunArgs(t, dir)
+		})
+		if err != nil {
+			t.Fatalf("run: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
+		}
+		gp, err := profile.LoadGlobal()
+		if err != nil || gp == nil {
+			t.Fatalf("expected the wizard to write ~/.glovebox/profile.yaml, got (%v, %v)", gp, err)
+		}
+		if len(gp.PassthroughEnv) != 0 {
+			t.Errorf("passthrough_env = %v, want nothing after a 'no'", gp.PassthroughEnv)
+		}
+		if len(stub.runCalls) != 1 {
+			t.Fatalf("expected exactly one container created by this run, got %d", len(stub.runCalls))
+		}
+		cfg := stub.runCalls[0]
+		if len(cfg.PassthroughEnv) != 0 {
+			t.Errorf("RunConfig.PassthroughEnv = %v, want nothing", cfg.PassthroughEnv)
+		}
+		if got := cfg.Labels[runtime.PassthroughEnvLabel]; got != "" {
+			t.Errorf("%s label = %q, want empty", runtime.PassthroughEnvLabel, got)
+		}
+		if strings.Contains(stdout, hostVar+" (host)") || strings.Contains(stderr, hostVar+" (host)") {
+			t.Errorf("a variable the user declined must not appear in the banner:\nstdout: %q\nstderr: %q", stdout, stderr)
+		}
+	})
+}
+
+// TestRunEnvValueCheckFollowsContainerCreation pins the scope of the up-front --env-file value check.
+// A run that is about to create a container has values to deliver, so a value the runtime cannot
+// encode must fail before the container is removed, created, or an image built. A run that keeps an
+// existing container delivers no values at all - its environment was fixed when it was created - so
+// the same value must not lock the project out of a container that would have started, and the only
+// thing it gets is the env-drift notice.
+func TestRunEnvValueCheckFollowsContainerCreation(t *testing.T) {
+	const oversizedMarker = "OVERSIZED_ENV_VALUE_NOT_PRINTED_42"
+	oversized := oversizedMarker + strings.Repeat("A", 70000) // past the 64 KiB --env-file line limit
+	const driftNotice = "Container environment is out of date (added: BIG, OK1)"
+
+	writeProjectEnv := func(t *testing.T, dir, content string) {
+		t.Helper()
+		envPath := filepath.Join(dir, ".glovebox", "env")
+		if err := os.MkdirAll(filepath.Dir(envPath), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(envPath, []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	writeGlobalEnv := func(t *testing.T, content string) {
+		t.Helper()
+		envPath := filepath.Join(os.Getenv("HOME"), ".glovebox", "env")
+		if err := os.MkdirAll(filepath.Dir(envPath), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(envPath, []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// A container created before BIG and OK1 existed in the env file: nothing env-wise was stamped on
+	// it, so both new names show up as env drift while the container itself starts fine.
+	existingContainerStub := func(dir string, running bool) *envValidatingCommandStub {
+		stub := newEnvValidatingCommandStub(dir, &runtime.ContainerState{
+			Exists:      true,
+			Running:     running,
+			ImageDigest: "sha256:base",
+			Labels:      map[string]string{runtime.PassthroughEnvLabel: ""},
+		})
+		return stub
+	}
+
+	assertKeepsExistingContainer := func(t *testing.T, stdout, stderr string, stub *envValidatingCommandStub, wantStart, wantAttach, wantExec bool) {
+		t.Helper()
+		if len(stub.validated) != 0 {
+			t.Errorf("a run that keeps an existing container delivers no env values, so it must not run the --env-file value check: %d validations", len(stub.validated))
+		}
+		if got := len(stub.startCalls); (got == 1) != wantStart || got > 1 {
+			t.Errorf("startCalls = %d, want a start: %v", got, wantStart)
+		}
+		if got := len(stub.attachCalls); (got == 1) != wantAttach || got > 1 {
+			t.Errorf("attachCalls = %d, want an attach: %v", got, wantAttach)
+		}
+		if got := len(stub.execArgvs); (got == 1) != wantExec || got > 1 {
+			t.Errorf("execArgvs = %q, want one exec: %v", stub.execArgvs, wantExec)
+		}
+		if len(stub.created) != 0 || len(stub.removed) != 0 {
+			t.Errorf("the existing container must be left as it is, created=%d removed=%v", len(stub.created), stub.removed)
+		}
+		if len(stub.buildCalls) != 0 {
+			t.Errorf("nothing to build, buildCalls=%v", stub.buildCalls)
+		}
+		combined := stdout + "\n" + stderr
+		if !strings.Contains(combined, driftNotice) {
+			t.Errorf("expected the env-drift notice %q instead of a hard failure, stdout:\n%s\nstderr:\n%s", driftNotice, stdout, stderr)
+		}
+		if strings.Contains(combined, oversizedMarker) {
+			t.Errorf("output leaked the offending value:\nstdout: %q\nstderr: %q", stdout, stderr)
+		}
+	}
+
+	assertRefusedBeforeCreating := func(t *testing.T, err error, stdout, stderr string, stub *envValidatingCommandStub) {
+		t.Helper()
+		if err == nil {
+			t.Fatalf("expected the oversized value to be refused\nstdout: %q\nstderr:\n%s", stdout, stderr)
+		}
+		if !strings.Contains(err.Error(), "BIG") {
+			t.Errorf("error = %v, want it to name BIG", err)
+		}
+		if strings.Contains(err.Error(), oversizedMarker) || strings.Contains(stdout, oversizedMarker) || strings.Contains(stderr, oversizedMarker) {
+			t.Errorf("the error must name variables only (found %q)", oversizedMarker)
+		}
+		if len(stub.validated) != 1 {
+			t.Errorf("expected exactly one pre-flight validation, got %d", len(stub.validated))
+		}
+		if len(stub.removed) != 0 {
+			t.Errorf("RemoveContainer must not have been called, removed=%v", stub.removed)
+		}
+		if len(stub.buildCalls) != 0 || len(stub.runCalls) != 0 || len(stub.created) != 0 || len(stub.execArgvs) != 0 {
+			t.Errorf("nothing may be built or run, builds=%v runs=%d created=%d execs=%q",
+				stub.buildCalls, len(stub.runCalls), len(stub.created), stub.execArgvs)
+		}
+		if stdout != "" {
+			t.Errorf("stdout = %q, want nothing before the failure", stdout)
+		}
+	}
+
+	t.Run("an oversized project env value does not block an existing stopped container", func(t *testing.T) {
+		resetRunGlobals(t)
+		dir := setupProjectDirForRunTest(t)
+		writeProjectEnv(t, dir, "BIG="+oversized+"\nOK1=ok\n")
+
+		stub := existingContainerStub(dir, false)
+		rt = stub
+
+		stdout, stderr, err := captureRunStreams(t, func() error {
+			return executeRunArgs(t, dir)
+		})
+		if err != nil {
+			t.Fatalf("the env file must not lock the project out of its container: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
+		}
+		assertKeepsExistingContainer(t, stdout, stderr, stub, true, false, false)
+	})
+
+	t.Run("a command still runs in the existing container", func(t *testing.T) {
+		resetRunGlobals(t)
+		captureExitCode(t)
+		dir := setupProjectDirForRunTest(t)
+		writeProjectEnv(t, dir, "BIG="+oversized+"\nOK1=ok\n")
+
+		stub := existingContainerStub(dir, false)
+		stub.execOutput = "hello\n"
+		rt = stub
+
+		stdout, stderr, err := captureRunStreams(t, func() error {
+			return executeRunArgs(t, dir, "--", "cat", "f")
+		})
+		if err != nil {
+			t.Fatalf("run -- cat f: %v\nstdout: %q\nstderr:\n%s", err, stdout, stderr)
+		}
+		if stdout != "hello\n" {
+			t.Errorf("stdout = %q, want exactly the command's output", stdout)
+		}
+		assertKeepsExistingContainer(t, stdout, stderr, stub, false, false, true)
+	})
+
+	t.Run("a running container is still attached to", func(t *testing.T) {
+		resetRunGlobals(t)
+		dir := setupProjectDirForRunTest(t)
+		writeProjectEnv(t, dir, "BIG="+oversized+"\nOK1=ok\n")
+
+		stub := existingContainerStub(dir, true)
+		rt = stub
+
+		stdout, stderr, err := captureRunStreams(t, func() error {
+			return executeRunArgs(t, dir)
+		})
+		if err != nil {
+			t.Fatalf("attaching to a running container must not be blocked by the env file: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
+		}
+		assertKeepsExistingContainer(t, stdout, stderr, stub, false, true, false)
+	})
+
+	t.Run("an oversized value in ~/.glovebox/env does not block every project's container either", func(t *testing.T) {
+		resetRunGlobals(t)
+		dir := setupProjectDirForRunTest(t)
+		writeGlobalEnv(t, "BIG="+oversized+"\nOK1=ok\n")
+
+		stub := existingContainerStub(dir, false)
+		rt = stub
+
+		stdout, stderr, err := captureRunStreams(t, func() error {
+			return executeRunArgs(t, dir)
+		})
+		if err != nil {
+			t.Fatalf("the global env file must not lock out an existing container: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
+		}
+		assertKeepsExistingContainer(t, stdout, stderr, stub, true, false, false)
+	})
+
+	t.Run("--fresh with an existing container still refuses before removing it or building", func(t *testing.T) {
+		resetRunGlobals(t)
+		captureExitCode(t)
+		dir := setupProjectDirForRunTest(t)
+		writeProjectEnv(t, dir, "BIG="+oversized+"\nOK1=ok\n")
+
+		stub := existingContainerStub(dir, false)
+		stub.imageDigests = map[string]string{} // the image would have to be rebuilt: it must not be
+		rt = stub
+
+		stdout, stderr, err := captureRunStreams(t, func() error {
+			return executeRunArgs(t, dir, "--fresh", "-y", "--", "true")
+		})
+		assertRefusedBeforeCreating(t, err, stdout, stderr, stub)
+		if !strings.Contains(err.Error(), "64 KiB") {
+			t.Errorf("error = %v, want the --env-file line limit", err)
+		}
+	})
+
+	t.Run("a run with no existing container still refuses before creating one", func(t *testing.T) {
+		resetRunGlobals(t)
+		dir := setupProjectDirForRunTest(t)
+		writeProjectEnv(t, dir, "BIG="+oversized+"\nOK1=ok\n")
+
+		stub := newEnvValidatingCommandStub(dir, &runtime.ContainerState{Exists: false})
+		stub.imageDigests = map[string]string{} // no project image yet either
+		rt = stub
+
+		stdout, stderr, err := captureRunStreams(t, func() error {
+			return executeRunArgs(t, dir)
+		})
+		assertRefusedBeforeCreating(t, err, stdout, stderr, stub)
+	})
+
+	t.Run("--rm still refuses before creating the ephemeral container", func(t *testing.T) {
+		resetRunGlobals(t)
+		dir := setupProjectDirForRunTest(t)
+		writeProjectEnv(t, dir, "BIG="+oversized+"\nOK1=ok\n")
+
+		stub := existingContainerStub(dir, false)
+		stub.imageDigests = map[string]string{}
+		rt = stub
+
+		stdout, stderr, err := captureRunStreams(t, func() error {
+			return executeRunArgs(t, "--rm", dir)
+		})
+		assertRefusedBeforeCreating(t, err, stdout, stderr, stub)
 	})
 }
