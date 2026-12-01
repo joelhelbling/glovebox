@@ -248,11 +248,13 @@ func runRun(cmd *cobra.Command, args []string) error {
 
 	// A read-only look at the persistent container says what this run is about to do to it, and only a
 	// run that is about to create a container has environment values to deliver. Inspecting is read-only,
-	// so it can happen before the image decision instead of after it.
+	// so it can happen before the image decision instead of after it - but it is only good for that
+	// decision: the state used to act on the container is read again below, after whatever the image
+	// decision took (a build, the first-run wizard).
 	containerName := docker.ContainerName(absPath)
-	var state *runtime.ContainerState
+	var preFlightState *runtime.ContainerState
 	if !runRM {
-		state, err = rt.InspectContainer(containerName)
+		preFlightState, err = rt.InspectContainer(containerName)
 		if err != nil {
 			return fmt.Errorf("inspecting container %s: %w", containerName, err)
 		}
@@ -263,7 +265,7 @@ func runRun(cmd *cobra.Command, args []string) error {
 	// runtime cannot encode should fail before either happens, not after. A run that keeps an existing
 	// container delivers no values at all - its environment was fixed when the container was created - so
 	// it is not blocked by a value that only the pipe would have rejected.
-	if runRM || runFresh || state == nil || !state.Exists {
+	if runRM || runFresh || preFlightState == nil || !preFlightState.Exists {
 		pendingValues, err := resolveRunEnvValues(absPath, cliOverrides)
 		if err != nil {
 			if cmd != nil {
@@ -344,8 +346,14 @@ func runRun(cmd *cobra.Command, args []string) error {
 		return reportCommandStatus(rt.RunInteractive(buildRunConfig(containerName, imageName, absPath, workspacePath, true, command, envRes, stateMounts)), nil)
 	}
 
-	// Persistent mode. containerName and state come from the inspect above; the container has not been
-	// touched since.
+	// Persistent mode. The container is inspected again here rather than reusing the read above: an
+	// auto-build or the first-run wizard can take long enough for another session to create, start or
+	// remove this container, and acting on a state that old would either fail with a name conflict or
+	// start something that is not there.
+	state, err := rt.InspectContainer(containerName)
+	if err != nil {
+		return fmt.Errorf("inspecting container %s: %w", containerName, err)
+	}
 
 	// Handle --fresh: remove existing stopped container before recreating
 	if runFresh && state.Exists {
@@ -499,12 +507,14 @@ func runRun(cmd *cobra.Command, args []string) error {
 // and the -e overrides - which is everything the runtime's value rules apply to. Host passthrough
 // variables are handed over name-only and their host values are never validated, so leaving the
 // passthrough lookup out keeps the up-front check exactly as wide as what is delivered, and does not
-// load the global profile an extra time.
+// load the global profile an extra time. CheckWarnings is off: these warnings are reported from the
+// resolution that runs after the image decision, and computing them here too would run the git safety
+// subprocesses on every creating run for nothing.
 func resolveRunEnvValues(absPath string, cliOverrides []envfile.Entry) (*envfile.Resolution, error) {
 	return envfile.Resolve(envfile.ResolveOptions{
 		ProjectDir:    absPath,
 		CLIOverrides:  cliOverrides,
-		CheckWarnings: true,
+		CheckWarnings: false,
 		DisplayPath:   collapsePath,
 	})
 }

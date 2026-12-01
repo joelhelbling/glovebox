@@ -3,6 +3,7 @@ package cmd
 import (
 	"errors"
 	"fmt"
+	"github.com/joelhelbling/glovebox/internal/envfile"
 	"io"
 	"os"
 	"os/exec"
@@ -3369,4 +3370,168 @@ func TestRunEnvValueCheckFollowsContainerCreation(t *testing.T) {
 		})
 		assertRefusedBeforeCreating(t, err, stdout, stderr, stub)
 	})
+}
+
+// TestRunReinspectsTheContainerAfterTheImageDecision covers the window between the read-only inspect
+// that decides whether the pre-flight is needed and the inspect the persistent path acts on. An
+// auto-build or the first-run wizard can take long enough for another glovebox session to create,
+// start or remove this container; on origin/main the single inspect happened after all of that, and
+// reusing the earlier answer would not.
+func TestRunReinspectsTheContainerAfterTheImageDecision(t *testing.T) {
+	t.Run("a container created by another session during the build is used, not recreated", func(t *testing.T) {
+		resetRunGlobals(t)
+		captureExitCode(t)
+		dir := setupProjectDirForRunTest(t)
+
+		stub := newCommandStubForRunTest(dir, &runtime.ContainerState{Exists: false})
+		stub.imageDigests = map[string]string{} // the project image is missing too, so run builds it
+		stub.containerStates = map[string]*runtime.ContainerState{}
+		// First answer (before the image decision): nothing exists. Second answer (after the build):
+		// another session has created the container in the meantime.
+		stub.inspectQueue = []*runtime.ContainerState{
+			{Exists: false},
+			{Exists: true, Running: false, ImageDigest: "sha256:other"},
+		}
+		stub.execOutput = "hello\n"
+		rt = stub
+
+		stdout, stderr, err := captureRunStreams(t, func() error {
+			return executeRunArgs(t, dir, "--", "cat", "f")
+		})
+		if err != nil {
+			t.Fatalf("run: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
+		}
+
+		name := docker.ContainerName(dir)
+		if len(stub.buildCalls) == 0 {
+			t.Fatalf("this test needs the auto-build window; buildCalls = %v", stub.buildCalls)
+		}
+		if len(stub.inspectCalls) < 2 {
+			t.Fatalf("inspectCalls = %v, want the container inspected again after the image decision", stub.inspectCalls)
+		}
+		if len(stub.created) != 0 {
+			t.Errorf("run created %d container(s) although one already existed: %+v", len(stub.created), stub.created)
+		}
+		if len(stub.execNames) != 1 || stub.execNames[0] != name {
+			t.Errorf("execNames = %v, want the command run in the existing container %s", stub.execNames, name)
+		}
+		if stdout != "hello\n" {
+			t.Errorf("stdout = %q, want the command's output", stdout)
+		}
+		if !strings.Contains(stderr, "existing") {
+			t.Errorf("banner should describe the container as existing, stderr:\n%s", stderr)
+		}
+	})
+
+	t.Run("a container removed by another session during the build is created, not started", func(t *testing.T) {
+		resetRunGlobals(t)
+		captureExitCode(t)
+		dir := setupProjectDirForRunTest(t)
+
+		stub := newCommandStubForRunTest(dir, &runtime.ContainerState{Exists: true, Running: false, ImageDigest: "sha256:base"})
+		stub.imageDigests = map[string]string{"glovebox:base": "sha256:base"}
+		// First answer: it exists (so the pre-flight is skipped, as it is for any kept container).
+		// Second answer: glovebox clean took it while the image decision was running.
+		stub.inspectQueue = []*runtime.ContainerState{
+			{Exists: true, Running: false, ImageDigest: "sha256:base"},
+			{Exists: false},
+		}
+		stub.runOutput = ""
+		rt = stub
+
+		_, stderr, err := captureRunStreams(t, func() error {
+			return executeRunArgs(t, dir)
+		})
+		if err != nil {
+			t.Fatalf("run: %v\nstderr:\n%s", err, stderr)
+		}
+
+		name := docker.ContainerName(dir)
+		if len(stub.startCalls) != 0 {
+			t.Errorf("startCalls = %v, want no attempt to start a container that is no longer there", stub.startCalls)
+		}
+		if len(stub.runCalls) != 1 || stub.runCalls[0].ContainerName != name {
+			t.Errorf("runCalls = %+v, want one call creating a new container %s", stub.runCalls, name)
+		}
+		if len(stub.inspectCalls) < 2 {
+			t.Fatalf("inspectCalls = %v, want the container inspected again after the image decision", stub.inspectCalls)
+		}
+	})
+
+	t.Run("--rm never inspects the persistent container", func(t *testing.T) {
+		resetRunGlobals(t)
+		captureExitCode(t)
+		dir := setupProjectDirForRunTest(t)
+
+		stub := newCommandStubForRunTest(dir, &runtime.ContainerState{Exists: false})
+		stub.execOutput = "hello\n"
+		rt = stub
+
+		if _, _, err := captureRunStreams(t, func() error {
+			return executeRunArgs(t, dir, "--rm", "--", "cat", "f")
+		}); err != nil {
+			t.Fatalf("run --rm: %v", err)
+		}
+		if len(stub.inspectCalls) != 0 {
+			t.Errorf("inspectCalls = %v, want none: --rm never touches the persistent container", stub.inspectCalls)
+		}
+	})
+}
+
+// TestRunPreFlightResolutionSkipsWarnings pins the cheapness of the up-front value check: it must see
+// the same values the run will deliver, but it must not recompute the permission and git-safety
+// warnings (which spawn git subprocesses) because those are reported from the resolution that runs
+// after the image decision, and printing them twice would be the bigger mistake.
+func TestRunPreFlightResolutionSkipsWarnings(t *testing.T) {
+	resetRunGlobals(t)
+	dir := setupProjectDirForRunTest(t)
+	if err := os.MkdirAll(filepath.Join(dir, ".glovebox"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	// 0644 is readable by group and others, which is what makes the full resolution warn.
+	if err := os.WriteFile(filepath.Join(dir, ".glovebox", "env"), []byte("FU34_FILE=one\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	overrides := []envfile.Entry{{Key: "FU34_CLI", Value: "cli"}}
+
+	pending, err := resolveRunEnvValues(dir, overrides)
+	if err != nil {
+		t.Fatalf("resolveRunEnvValues: %v", err)
+	}
+	full, err := resolveRunEnv(dir, overrides)
+	if err != nil {
+		t.Fatalf("resolveRunEnv: %v", err)
+	}
+
+	if len(full.Warnings) == 0 {
+		t.Fatal("this test needs a resolution that produces a warning; the setup stopped producing one")
+	}
+	if len(pending.Warnings) != 0 {
+		t.Errorf("the pre-flight resolution reported %d warning(s) it cannot print: %v", len(pending.Warnings), pending.Warnings)
+	}
+
+	// The warning work is the only thing the pre-flight leaves out: the values it validates are the
+	// values the runtime will be given.
+	pendingValues, fullValues := envFileValues(pending), envFileValues(full)
+	if !reflect.DeepEqual(pendingValues, fullValues) {
+		t.Errorf("pre-flight validates %v but the run delivers %v", testSortedKeys(pendingValues), testSortedKeys(fullValues))
+	}
+	for _, name := range []string{"FU34_FILE", "FU34_CLI"} {
+		if _, ok := pendingValues[name]; !ok {
+			t.Errorf("pre-flight does not see %s, which the run will deliver", name)
+		}
+	}
+	if _, ok := pendingValues["MY_API_TOKEN"]; ok {
+		t.Error("host passthrough values must not be part of the pre-flight: they travel name-only, from the host")
+	}
+}
+
+// testSortedKeys lists a map's keys in order, for error messages that compare two resolutions.
+func testSortedKeys(values map[string]string) []string {
+	keys := make([]string, 0, len(values))
+	for k := range values {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
 }
