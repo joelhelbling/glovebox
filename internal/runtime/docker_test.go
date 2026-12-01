@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -655,7 +656,7 @@ exit 0`
 		withFakeCLIScript(t, "docker", buildCLI)
 
 		var stdout, build, stderr bytes.Buffer
-		err := NewDocker(Stdio{Stdout: &stdout, Stderr: &stderr, Build: &build}).
+		err := NewDocker(Stdio{Stdout: &stdout, Stderr: &stderr, Build: fixedBuild(&build)}).
 			BuildImage("/tmp/Dockerfile", "/ctx", "glovebox:base")
 		if err != nil {
 			t.Fatalf("BuildImage: %v", err)
@@ -697,7 +698,7 @@ esac
 exit 0`)
 
 		var stdout, build bytes.Buffer
-		rt := NewDocker(Stdio{Stdout: &stdout, Stderr: &bytes.Buffer{}, Build: &build})
+		rt := NewDocker(Stdio{Stdout: &stdout, Stderr: &bytes.Buffer{}, Build: fixedBuild(&build)})
 
 		if err := rt.ExecCommand("glovebox-app-12345678", "/app", []string{"make"}); err != nil {
 			t.Fatalf("ExecCommand: %v", err)
@@ -1879,5 +1880,90 @@ func TestDockerRuntime_CommandLifecycleInterruptedStart(t *testing.T) {
 			t.Fatalf("the container Glovebox started for the command was left running")
 		}
 		time.Sleep(200 * time.Millisecond)
+	}
+}
+
+// fdReportingBuildCLI builds a fake runtime CLI snippet whose build subcommand reports, on its own
+// stdout, what kind of descriptor os/exec actually handed it: `readlink /proc/self/fd/1` prints the
+// destination file's own path for a real file, and `pipe:[...]` when exec had to create a pipe because
+// the writer it was given was not an *os.File. The report must not use command substitution - a `$(...)`
+// would run readlink in a subshell whose stdout is a pipe, which is not what is being measured.
+func fdReportingBuildCLI(extraCases ...string) string {
+	snippet := "case \"$1\" in\n"
+	for _, c := range extraCases {
+		snippet += c + "\n"
+	}
+	return snippet + "  build) readlink /proc/self/fd/1; exit 0;;\nesac\nexit 0"
+}
+
+// openTestStream creates a real file a runtime can be given as a stream, and readFileStream reads back
+// what a child wrote into it.
+func openTestStream(t *testing.T, name string) *os.File {
+	t.Helper()
+	f, err := os.Create(filepath.Join(t.TempDir(), name))
+	if err != nil {
+		t.Fatalf("creating %s: %v", name, err)
+	}
+	t.Cleanup(func() { _ = f.Close() })
+	return f
+}
+
+func readFileStream(t *testing.T, f *os.File) string {
+	t.Helper()
+	data, err := os.ReadFile(f.Name())
+	if err != nil {
+		t.Fatalf("reading %s: %v", f.Name(), err)
+	}
+	return strings.TrimSpace(string(data))
+}
+
+// TestDockerRuntime_BuildImage_ExecGetsARealFile pins the property Stdio.Build was made a function for.
+// os/exec gives a child a pipe for any stdout that is not an *os.File, so a wrapper writer - even a
+// transparent one that only forwards bytes - would take `docker build` off the terminal: no TTY for a
+// builder that writes progress to stdout (Docker's legacy builder, and possibly Apple's `container
+// build`), and its stdout copied in a goroutine, so it can arrive after stderr instead of before it.
+// Whatever buildOutput resolves to has to reach exec as itself.
+func TestDockerRuntime_BuildImage_ExecGetsARealFile(t *testing.T) {
+	cases := []struct {
+		name     string
+		useBuild bool
+		stdio    func(stdout, build *os.File) Stdio
+	}{
+		{
+			name:  "with no Build, the build writes to Stdout itself",
+			stdio: func(stdout, build *os.File) Stdio { return Stdio{Stdout: stdout, Stderr: os.Stderr} },
+		},
+		{
+			name:     "with a Build, the build writes to the file Build resolves to",
+			useBuild: true,
+			stdio: func(stdout, build *os.File) Stdio {
+				return Stdio{Stdout: stdout, Stderr: os.Stderr, Build: func() io.Writer { return build }}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			withFakeCLIScript(t, "docker", fdReportingBuildCLI())
+			stdout := openTestStream(t, "stdout.log")
+			build := openTestStream(t, "build.log")
+			target, other := stdout, build
+			if tc.useBuild {
+				target, other = build, stdout
+			}
+
+			if err := NewDocker(tc.stdio(stdout, build)).BuildImage("/tmp/Dockerfile", "/ctx", "glovebox:fd-test"); err != nil {
+				t.Fatalf("BuildImage: %v", err)
+			}
+
+			report := readFileStream(t, target)
+			if report != target.Name() {
+				t.Errorf("the container CLI's stdout was %q, want %q: os/exec keeps the builder on its own stream only when it is handed an *os.File", report, target.Name())
+			}
+			if got := readFileStream(t, other); got != "" {
+				t.Errorf("the stream this build was not supposed to write to received %q", got)
+			}
+		})
 	}
 }

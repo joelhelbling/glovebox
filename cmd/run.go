@@ -246,27 +246,54 @@ func runRun(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("not a directory: %s", absPath)
 	}
 
-	// Resolve the container environment first, and check the values before anything is disturbed:
-	// --fresh is about to delete a container and a missing image is about to be built, and a value
-	// the runtime cannot deliver should fail before either happens, not after.
-	envRes, err := resolveRunEnv(absPath, cliOverrides)
-	if err != nil {
-		if cmd != nil {
-			cmd.SilenceUsage = true
+	// A read-only look at the persistent container says what this run is about to do to it, and only a
+	// run that is about to create a container has environment values to deliver. Inspecting is read-only,
+	// so it can happen before the image decision instead of after it.
+	containerName := docker.ContainerName(absPath)
+	var state *runtime.ContainerState
+	if !runRM {
+		state, err = rt.InspectContainer(containerName)
+		if err != nil {
+			return fmt.Errorf("inspecting container %s: %w", containerName, err)
 		}
-		return err
 	}
-	if err := validateEnvFileValues(envRes); err != nil {
-		if cmd != nil {
+
+	// The values destined for the runtime's --env-file pipe are checked before anything is disturbed:
+	// --fresh is about to delete a container and a missing image is about to be built, and a value the
+	// runtime cannot encode should fail before either happens, not after. A run that keeps an existing
+	// container delivers no values at all - its environment was fixed when the container was created - so
+	// it is not blocked by a value that only the pipe would have rejected.
+	if runRM || runFresh || state == nil || !state.Exists {
+		pendingValues, err := resolveRunEnvValues(absPath, cliOverrides)
+		if err != nil {
+			if cmd != nil {
+				cmd.SilenceUsage = true
+			}
+			return err
+		}
+		if err := validateEnvFileValues(pendingValues); err != nil {
+			if cmd != nil {
+				cmd.SilenceUsage = true
+			}
+			return err
+		}
+	}
+
+	// Determine which image to use (and fetch its current digest in one inspect call). On a first run
+	// this is also where the base-profile wizard writes ~/.glovebox/profile.yaml - including the
+	// passthrough_env it has just asked the user about - so the environment this run delivers is resolved
+	// only after it returns.
+	imageName, imageDigest, err := determineImage(absPath)
+	if err != nil {
+		if (errors.Is(err, ErrAborted) || errors.Is(err, errStdinOwnedByCommand)) && cmd != nil {
 			cmd.SilenceUsage = true
 		}
 		return err
 	}
 
-	// Determine which image to use (and fetch its current digest in one inspect call)
-	imageName, imageDigest, err := determineImage(absPath)
+	envRes, err := resolveRunEnv(absPath, cliOverrides)
 	if err != nil {
-		if (errors.Is(err, ErrAborted) || errors.Is(err, errStdinOwnedByCommand)) && cmd != nil {
+		if cmd != nil {
 			cmd.SilenceUsage = true
 		}
 		return err
@@ -317,14 +344,8 @@ func runRun(cmd *cobra.Command, args []string) error {
 		return reportCommandStatus(rt.RunInteractive(buildRunConfig(containerName, imageName, absPath, workspacePath, true, command, envRes, stateMounts)), nil)
 	}
 
-	// Persistent mode
-	containerName := docker.ContainerName(absPath)
-
-	// Inspect container once for Exists, Running, ImageDigest, Env, and Labels
-	state, err := rt.InspectContainer(containerName)
-	if err != nil {
-		return fmt.Errorf("inspecting container %s: %w", containerName, err)
-	}
+	// Persistent mode. containerName and state come from the inspect above; the container has not been
+	// touched since.
 
 	// Handle --fresh: remove existing stopped container before recreating
 	if runFresh && state.Exists {
@@ -474,6 +495,20 @@ func runRun(cmd *cobra.Command, args []string) error {
 	return handlePostExit(containerName, imageName, workspacePath)
 }
 
+// resolveRunEnvValues resolves only what travels through the runtime's --env-file pipe - the env files
+// and the -e overrides - which is everything the runtime's value rules apply to. Host passthrough
+// variables are handed over name-only and their host values are never validated, so leaving the
+// passthrough lookup out keeps the up-front check exactly as wide as what is delivered, and does not
+// load the global profile an extra time.
+func resolveRunEnvValues(absPath string, cliOverrides []envfile.Entry) (*envfile.Resolution, error) {
+	return envfile.Resolve(envfile.ResolveOptions{
+		ProjectDir:    absPath,
+		CLIOverrides:  cliOverrides,
+		CheckWarnings: true,
+		DisplayPath:   collapsePath,
+	})
+}
+
 func resolveRunEnv(absPath string, cliOverrides []envfile.Entry) (*envfile.Resolution, error) {
 	passthroughEnv, err := profile.EffectivePassthroughEnv(absPath)
 	if err != nil {
@@ -509,7 +544,8 @@ func envFileValues(envRes *envfile.Resolution) map[string]string {
 }
 
 // validateEnvFileValues asks the runtime, before glovebox touches a container, whether the values
-// it is about to deliver can travel through its --env-file mechanism at all. The error is returned
+// it is about to deliver can travel through its --env-file mechanism at all. runRun calls it only for
+// runs that are about to create a container. The error is returned
 // unchanged: it names variables only, never values. Runtimes that do not report the rules (a test
 // double, for instance) are skipped, exactly as the optional CommandRunner capability is.
 func validateEnvFileValues(envRes *envfile.Resolution) error {

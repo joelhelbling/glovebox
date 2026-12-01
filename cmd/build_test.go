@@ -978,4 +978,104 @@ func TestBuildChatterColourShapes(t *testing.T) {
 			t.Errorf("stdout does not contain %q (reset after the newline), got:\n%q", wantPrintf, stdout)
 		}
 	})
+
+	// The two rebuild warnings in buildImage are whole lines, and the line above each of them
+	// ("⚠ Image ... has been/has changed ...") is genuinely Printf-shaped, so both shapes show up in
+	// one capture.
+	overwriteWarnings := func(t *testing.T, caps runtime.Capabilities, want, wrong string) {
+		t.Helper()
+		resetBuildGlobals(t)
+		resetRunGlobals(t) // saves and restores chatterToStderr and promptReader too
+		chatterToStderr = false
+
+		gp, origDF := setupBaseProfileForBuildTest(t)
+		// The current image digest differs from the one the profile recorded, which is what makes
+		// buildImage warn before asking "Proceed with rebuild?".
+		rt = &stubRuntime{
+			id:           "docker",
+			name:         "Docker",
+			caps:         caps,
+			imageDigests: map[string]string{"glovebox:base": "sha256:committed-v2"},
+		}
+		promptReader = strings.NewReader("n\n") // decline: the warning prints, then the build aborts
+		forceColourForTest(t)
+
+		stdout, stderr, err := captureRunStreams(t, func() error {
+			return buildImage(gp, gp.DockerfilePath(), "glovebox:base", origDF, "")
+		})
+		if !errors.Is(err, ErrAborted) {
+			t.Fatalf("expected the declined rebuild to abort, got %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
+		}
+
+		if !strings.Contains(stdout, want) {
+			t.Errorf("stdout does not contain %q (reset before the newline), got:\n%q", want, stdout)
+		}
+		if strings.Contains(stdout, wrong) {
+			t.Error("this site has gone back to a Printf-shaped chatter call; the reset must close the line")
+		}
+	}
+
+	t.Run("whole-line commit-overwrite warning closes the colour before the newline", func(t *testing.T) {
+		overwriteWarnings(t,
+			runtime.Capabilities{SupportsCommit: true},
+			"\x1b[33m  Rebuilding from the Dockerfile will overwrite those committed changes.\x1b[0m\n",
+			"\x1b[33m  Rebuilding from the Dockerfile will overwrite those committed changes.\n\x1b[0m",
+		)
+	})
+
+	t.Run("whole-line warning for a runtime without commit support closes the colour before the newline", func(t *testing.T) {
+		overwriteWarnings(t,
+			runtime.Capabilities{SupportsCommit: false},
+			"\x1b[33m  Rebuilding from the Dockerfile will replace the current image.\x1b[0m\n",
+			"\x1b[33m  Rebuilding from the Dockerfile will replace the current image.\n\x1b[0m",
+		)
+	})
+
+	// 'glovebox build' for a project whose base image has moved on prints a whole-line yellow warning
+	// from buildProjectImage, followed by a plain uncoloured line.
+	t.Run("whole-line changed-base-image warning closes the colour before the newline", func(t *testing.T) {
+		resetRunGlobals(t) // also clears chatterToStderr, so a plain build stays on stdout
+		chatterToStderr = false
+		dir := setupProjectDirForRunTest(t)
+		t.Chdir(dir)
+		imageName := setupProjectProfileForRunTest(t, dir, []string{"tools/tmux-ubuntu"})
+
+		// The project remembers a base digest that no longer matches the image on the runtime.
+		pp, err := profile.LoadProject(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pp.SetBaseDigest("docker", "sha256:old-base")
+		if err := pp.Save(); err != nil {
+			t.Fatal(err)
+		}
+
+		rt = &stubRuntime{
+			id:               "docker",
+			name:             "Docker",
+			caps:             runtime.Capabilities{SupportsCommit: true},
+			imageDigests:     map[string]string{"glovebox:base": "sha256:new-base"},
+			afterBuildDigest: map[string]string{imageName: "sha256:project-built"},
+		}
+		forceColourForTest(t)
+
+		stdout, stderr, err := captureRunStreams(t, func() error {
+			return executeBuildArgs(t)
+		})
+		if err != nil {
+			t.Fatalf("build: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
+		}
+
+		const want = "\x1b[33m⚠ Base image has changed since last build\x1b[0m\n"
+		if !strings.Contains(stdout, want) {
+			t.Errorf("stdout does not contain %q (reset before the newline), got:\n%q", want, stdout)
+		}
+		const wrong = "\x1b[33m⚠ Base image has changed since last build\n\x1b[0m"
+		if strings.Contains(stdout, wrong) {
+			t.Error("this site has gone back to a Printf-shaped chatter call; the reset must close the line")
+		}
+		if !strings.Contains(stdout, "Project image will be rebuilt with new base.\n") {
+			t.Errorf("stdout does not contain the plain line under the warning, got:\n%q", stdout)
+		}
+	})
 }

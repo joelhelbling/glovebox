@@ -320,18 +320,24 @@ type Stdio struct {
 	Stdout io.Writer
 	Stderr io.Writer
 
-	// Build is where the container CLI's image-build output is written: a caller that carries a
-	// command's own output on Stdout keeps the (often long) build log out of it. nil falls back to
-	// Stdout, which is what every other path - including a plain `glovebox build` - uses.
-	Build io.Writer
+	// Build resolves, at the moment an image build starts, where the container CLI's build output is
+	// written: a caller that carries a command's own output on Stdout keeps the (often long) build log out
+	// of it. It is a function rather than a writer so the runtime can hand the container CLI a real process
+	// file (os.Stdout / os.Stderr): os/exec gives a child a pipe for any stdout that is not an *os.File,
+	// which would take the builder off the terminal and reorder its output against stderr. Returning nil
+	// falls back to Stdout, which is what every other path - including a plain `glovebox build` - uses.
+	Build func() io.Writer
 }
 
-// buildOutput returns the stream image-build output belongs on: Build when one was given,
-// otherwise Stdout, exactly as before Build existed. Only BuildImage writes here; container run,
-// exec and attach output always goes to Stdout.
+// buildOutput returns the stream image-build output belongs on: whatever Build resolves to when the build
+// starts, otherwise Stdout, exactly as before Build existed. Whatever it resolves to is handed to the
+// container CLI unchanged, so a *os.File stays a *os.File. Only BuildImage writes here; container run, exec
+// and attach output always goes to Stdout.
 func (s Stdio) buildOutput() io.Writer {
 	if s.Build != nil {
-		return s.Build
+		if w := s.Build(); w != nil {
+			return w
+		}
 	}
 	return s.Stdout
 }

@@ -1,6 +1,9 @@
 package runtime
 
 import (
+	"bytes"
+	"io"
+	"os"
 	"strings"
 	"testing"
 )
@@ -269,6 +272,58 @@ func TestAsEnvValidator(t *testing.T) {
 	t.Run("a runtime without the capability reports false", func(t *testing.T) {
 		if _, ok := AsEnvValidator(runtimeWithoutEnvValidation{}); ok {
 			t.Error("runtimeWithoutEnvValidation should not report EnvValidator")
+		}
+	})
+}
+
+// fixedBuild stands in for a caller-supplied Stdio.Build that resolves to the same writer every time.
+func fixedBuild(w io.Writer) func() io.Writer {
+	return func() io.Writer { return w }
+}
+
+// TestBuildOutputHandsOverTheStreamItself covers the contract exec depends on: whatever Build resolves to
+// is handed to the container CLI unchanged. os/exec gives a child a pipe for any stdout that is not an
+// *os.File, so wrapping the stream here - even a transparent one - would take the builder off the terminal
+// and reorder its output against stderr.
+func TestBuildOutputHandsOverTheStreamItself(t *testing.T) {
+	t.Run("Build's own stream is returned unchanged", func(t *testing.T) {
+		calls := 0
+		s := Stdio{Stdout: os.Stdout, Stderr: os.Stderr, Build: func() io.Writer {
+			calls++
+			return os.Stderr
+		}}
+		if got := s.buildOutput(); got != io.Writer(os.Stderr) {
+			t.Errorf("buildOutput() = %T, want os.Stderr itself rather than a wrapper around it", got)
+		}
+		if calls != 1 {
+			t.Errorf("Build was called %d times, want exactly one resolution per build", calls)
+		}
+	})
+
+	t.Run("each build resolves the stream again", func(t *testing.T) {
+		commandMode := false
+		s := Stdio{Stdout: os.Stdout, Stderr: os.Stderr, Build: func() io.Writer {
+			if commandMode {
+				return os.Stderr
+			}
+			return os.Stdout
+		}}
+		if got := s.buildOutput(); got != io.Writer(os.Stdout) {
+			t.Fatalf("buildOutput() outside command mode = %T, want os.Stdout", got)
+		}
+		commandMode = true
+		if got := s.buildOutput(); got != io.Writer(os.Stderr) {
+			t.Errorf("buildOutput() in command mode = %T, want os.Stderr: a Stdio built earlier must not freeze the choice", got)
+		}
+	})
+
+	t.Run("no Build, or one that resolves to nil, falls back to Stdout", func(t *testing.T) {
+		var out bytes.Buffer
+		if got := (Stdio{Stdout: &out}).buildOutput(); got != io.Writer(&out) {
+			t.Errorf("without Build, buildOutput() = %T, want Stdout itself", got)
+		}
+		if got := (Stdio{Stdout: &out, Build: func() io.Writer { return nil }}).buildOutput(); got != io.Writer(&out) {
+			t.Errorf("with a Build that resolves to nil, buildOutput() = %T, want Stdout itself", got)
 		}
 	})
 }
