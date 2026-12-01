@@ -40,26 +40,46 @@ func effectiveRuntimeOverride() string {
 	return strings.TrimSpace(os.Getenv("GLOVEBOX_RUNTIME"))
 }
 
+// chatterStream hands the container runtime a stream for image-build output without capturing a
+// fixed one: it resolves the destination on every write, so the stream a runtime was created with
+// keeps following chatterToStderr even if the process later runs a different kind of command.
+type chatterStream struct{}
+
+func (chatterStream) Write(p []byte) (int, error) {
+	return chatterWriter().Write(p)
+}
+
+// runtimeStdio builds the stdio the container runtime is created with. Stdin/Stdout/Stderr are the
+// process streams; Build is glovebox's chatter stream, because an auto-built image's log is
+// glovebox's commentary, not the output of a command that owns stdout.
+func runtimeStdio() runtime.Stdio {
+	return runtime.Stdio{
+		Stdin:  os.Stdin,
+		Stdout: os.Stdout,
+		Stderr: os.Stderr,
+		Build:  chatterStream{},
+	}
+}
+
+// printRuntimeFallback prints the auto-detection notice: the message as one whole yellow line, then a
+// blank line (uncoloured) to separate it from whatever glovebox prints next.
+func printRuntimeFallback(msg string) {
+	chatterln(msg)
+	chatterPlainln()
+}
+
 // ensureRuntime lazily detects and initializes the container runtime.
 func ensureRuntime() error {
 	if rt != nil {
 		return nil
 	}
 
-	result, err := runtime.Detect(effectiveRuntimeOverride(), runtime.Stdio{
-		Stdin:  os.Stdin,
-		Stdout: os.Stdout,
-		Stderr: os.Stderr,
-		// An auto-built image's log is glovebox's commentary, not the command's output: when a
-		// command owns stdout it belongs on stderr instead.
-		Build: chatterWriter(),
-	})
+	result, err := runtime.Detect(effectiveRuntimeOverride(), runtimeStdio())
 	if err != nil {
 		return err
 	}
 	if result.FellBack {
-		chatterf("%s\n", result.FallbackMsg)
-		chatterf("\n")
+		printRuntimeFallback(result.FallbackMsg)
 	}
 	rt = result.Runtime
 	return nil

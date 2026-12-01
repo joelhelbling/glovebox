@@ -376,7 +376,20 @@ func buildContainerSection(cwd string, rtErr error) ui.StatusSection {
 		section.Items = append(section.Items,
 			ui.StatusItem{Label: "Passthrough", Value: fmt.Sprintf("%d configured", len(envVars))},
 		)
+		// Winning env sources for the names above; an env file (or a -e override, which
+		// status itself cannot receive) outranks the host value, so don't claim the host
+		// value is what the container sees.
+		envSources := map[string]envfile.Source{}
+		if envErr == nil && envRes != nil {
+			envSources = envRes.Sources
+		}
 		for _, envName := range envVars {
+			if src, ok := envSources[envName]; ok && src != envfile.SourceHost {
+				section.Items = append(section.Items,
+					ui.StatusItem{Value: fmt.Sprintf("%s (overridden by %s)", envName, src), IsList: true, Indent: 1, Status: ui.StatusOK},
+				)
+				continue
+			}
 			if os.Getenv(envName) != "" {
 				section.Items = append(section.Items,
 					ui.StatusItem{Value: envName + " (set on host)", IsList: true, Indent: 1, Status: ui.StatusOK},

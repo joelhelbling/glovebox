@@ -9,8 +9,11 @@ import (
 	"strings"
 )
 
-// Compile-time check that AppleRuntime implements Runtime.
-var _ Runtime = (*AppleRuntime)(nil)
+// Compile-time checks that AppleRuntime implements Runtime and the optional EnvValidator.
+var (
+	_ Runtime      = (*AppleRuntime)(nil)
+	_ EnvValidator = (*AppleRuntime)(nil)
+)
 
 // AppleRuntime implements Runtime using Apple Containers (macOS).
 type AppleRuntime struct {
@@ -374,6 +377,15 @@ func (a *AppleRuntime) ExecCommand(name, workspacePath string, argv []string) er
 	// `container exec` exits with the command's status, so every non-zero code - 125 included -
 	// is the command's own status here.
 	return execExitError(cmd.Run(), argv)
+}
+
+// ValidateEnvValues reports the first value in env that `container run --env-file` could not
+// carry, naming variables only. It runs the same rules RunInteractive's formatEnvFile call
+// enforces - including the rejection of Unicode newlines beyond \r and \n, which Apple
+// Containers' parser splits lines on - so a caller can learn about an undeliverable value before
+// it has removed or recreated a container.
+func (a *AppleRuntime) ValidateEnvValues(env map[string]string) error {
+	return validateEnvFile(env, envFileOptions{rejectUnicodeNewlines: true})
 }
 
 func (a *AppleRuntime) RunInteractive(cfg RunConfig) error {

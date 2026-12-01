@@ -918,3 +918,130 @@ func TestStatusSecretsDisplayAndSafetyWarnings(t *testing.T) {
 		t.Errorf("expected git not-ignored warning, got items: %+v", sec.Items)
 	}
 }
+
+// TestStatusPassthroughEnvOverriddenByEnvFiles covers the review finding that a name in
+// passthrough_env was shown as "(set on host)" even when an env file provided the winning
+// value: such names are now shown as "<NAME> (overridden by project file)" /
+// "(overridden by global file)", while names whose winning source really is the host keep
+// the existing "(set on host)" / "(not set on host)" rendering.
+//
+// Note on the '(overridden by -e flag)' variant: the status rendering reuses the envfile
+// Source strings, so a name whose winning source is envfile.SourceCLI would render exactly
+// that wording. `glovebox status` has no -e flag (only `glovebox run` defines -e and passes
+// CLIOverrides to envfile.Resolve), so that variant is not reachable from buildContainerSection
+// and is not asserted here.
+func TestStatusPassthroughEnvOverriddenByEnvFiles(t *testing.T) {
+	origRT := rt
+	rt = &stubRuntime{id: "docker", name: "Docker"}
+	t.Cleanup(func() { rt = origRT })
+
+	tmpHome := t.TempDir()
+	t.Setenv("HOME", tmpHome)
+
+	hostSecret := "HOST_PASSTHROUGH_SECRET_111"
+	globalSecret := "GLOBAL_FILE_SECRET_222"
+	projectSecret := "PROJECT_FILE_SECRET_333"
+
+	t.Setenv("PT_GLOBAL_FILE", hostSecret)
+	t.Setenv("PT_PROJECT_FILE", hostSecret)
+	t.Setenv("PT_HOST_ONLY", hostSecret)
+	t.Setenv("PT_NOT_SET_ON_HOST", "")
+
+	globalPath, err := profile.GlobalPath()
+	if err != nil {
+		t.Fatalf("GlobalPath() error: %v", err)
+	}
+	gp := profile.NewProfile()
+	gp.Mods = []string{"os/ubuntu"}
+	gp.PassthroughEnv = []string{"PT_GLOBAL_FILE", "PT_PROJECT_FILE", "PT_HOST_ONLY", "PT_NOT_SET_ON_HOST"}
+	if err := gp.SaveTo(globalPath); err != nil {
+		t.Fatalf("SaveTo(global) error: %v", err)
+	}
+
+	globalEnvPath := filepath.Join(tmpHome, ".glovebox", "env")
+	if err := os.MkdirAll(filepath.Dir(globalEnvPath), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(globalEnvPath, []byte(
+		"PT_GLOBAL_FILE="+globalSecret+"\nPT_PROJECT_FILE="+globalSecret+"\n",
+	), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	projectDir := filepath.Join(t.TempDir(), "my-app")
+	if err := os.MkdirAll(projectDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	projEnvPath := filepath.Join(projectDir, ".glovebox", "env")
+	if err := os.MkdirAll(filepath.Dir(projEnvPath), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(projEnvPath, []byte("PT_PROJECT_FILE="+projectSecret+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	sec := buildContainerSection(projectDir, nil)
+	rendered := ui.NewStatus().Render([]ui.StatusSection{sec})
+
+	// (d) No secret value may appear anywhere in the rendered status output.
+	for _, secret := range []string{hostSecret, globalSecret, projectSecret} {
+		if strings.Contains(rendered, secret) {
+			t.Errorf("status output leaked secret %q:\n%s", secret, rendered)
+		}
+	}
+
+	wants := []struct {
+		name   string
+		value  string
+		status ui.ItemStatus
+	}{
+		{"PT_PROJECT_FILE", "PT_PROJECT_FILE (overridden by project file)", ui.StatusOK},
+		{"PT_GLOBAL_FILE", "PT_GLOBAL_FILE (overridden by global file)", ui.StatusOK},
+		{"PT_HOST_ONLY", "PT_HOST_ONLY (set on host)", ui.StatusOK},
+		{"PT_NOT_SET_ON_HOST", "PT_NOT_SET_ON_HOST (not set on host)", ui.StatusWarning},
+	}
+
+	// Only look at the list items under the "Passthrough" header; the same names also
+	// appear once under "Secrets", which is expected and correct.
+	var passthroughItems []ui.StatusItem
+	inPassthrough := false
+	for _, item := range sec.Items {
+		if item.Label == "Passthrough" {
+			if item.Value == "4 configured" {
+				inPassthrough = true
+			}
+			continue
+		}
+		if inPassthrough && item.IsList {
+			passthroughItems = append(passthroughItems, item)
+		}
+	}
+	if !inPassthrough {
+		t.Fatalf("expected Passthrough header with 4 configured, got items: %+v", sec.Items)
+	}
+
+	for _, w := range wants {
+		var matched []ui.StatusItem
+		for _, item := range passthroughItems {
+			if item.Value == w.name || strings.HasPrefix(item.Value, w.name+" (") {
+				matched = append(matched, item)
+			}
+		}
+		if len(matched) != 1 {
+			t.Errorf("expected exactly 1 passthrough item for %s, got %d: %+v (all items: %+v)", w.name, len(matched), matched, sec.Items)
+			continue
+		}
+		if matched[0].Value != w.value || matched[0].Status != w.status {
+			t.Errorf("passthrough item for %s = %+v, want Value=%q Status=%v", w.name, matched[0], w.value, w.status)
+		}
+	}
+
+	// File-overridden names must never claim the host value is used.
+	for _, name := range []string{"PT_GLOBAL_FILE", "PT_PROJECT_FILE"} {
+		for _, item := range passthroughItems {
+			if strings.HasPrefix(item.Value, name+" (set on host") || strings.HasPrefix(item.Value, name+" (not set on host") {
+				t.Errorf("passthrough item for overridden %s claims host usage: %+v", name, item)
+			}
+		}
+	}
+}

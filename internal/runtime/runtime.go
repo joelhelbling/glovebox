@@ -226,6 +226,24 @@ func AsCommandRunner(rt Runtime) (CommandRunner, bool) {
 	return runner, ok
 }
 
+// EnvValidator reports whether a map of values can be delivered through this runtime's
+// --env-file mechanism, before any container work is done. Errors name variables only.
+//
+// Like CommandRunner this is an optional capability: callers must check for it, because not every
+// runtime (or test double) implements it. It exists so a caller that is about to delete, recreate
+// or otherwise disturb a container can find out that one of its values is undeliverable - a
+// newline, a NUL byte, an oversized line - before it has already done the damage, instead of
+// learning it from the container CLI after the old container is gone.
+type EnvValidator interface {
+	ValidateEnvValues(env map[string]string) error
+}
+
+// AsEnvValidator reports whether rt can validate --env-file values up front.
+func AsEnvValidator(rt Runtime) (EnvValidator, bool) {
+	validator, ok := rt.(EnvValidator)
+	return validator, ok
+}
+
 // TTYRequested reports whether Glovebox is attached to a terminal on both stdin and stdout.
 // Container CLIs refuse -t when their stdin is not a terminal, and a pseudo-TTY rewrites line
 // endings in piped output, so Glovebox only asks for one when it is really at a terminal.
@@ -359,44 +377,68 @@ func containsUnicodeNewline(s string) bool {
 	return false
 }
 
-// formatEnvFile serializes env into the line-oriented KEY=VALUE format accepted by
-// `docker --env-file` and Apple `container --env-file`. Keys are sorted for determinism.
-// Invalid UTF-8, newlines, NUL bytes, and lines >= 64 KiB are rejected with name-only errors
-// (never echoing variable values).
-func formatEnvFile(env map[string]string, opts envFileOptions) ([]byte, error) {
-	if len(env) == 0 {
-		return nil, nil
-	}
+// sortedEnvKeys returns env's variable names in sorted order, so both the validation report and
+// the serialized payload are deterministic: the same input names the same problem every run.
+func sortedEnvKeys(env map[string]string) []string {
 	keys := make([]string, 0, len(env))
 	for k := range env {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
+	return keys
+}
 
-	var buf bytes.Buffer
-	for _, k := range keys {
+// validateEnvFile reports the first entry that could not be carried by a --env-file line, checking
+// names in sorted order. A nil or empty map is valid and reports nil.
+//
+// Errors name variables only, never values: a value Glovebox cannot deliver is usually a secret,
+// and its contents do not belong in the message the user pastes into an issue.
+//
+// This is the single place the --env-file value rules live. formatEnvFile runs it before writing a
+// single line, and the runtimes expose it as EnvValidator so a caller can ask before it touches a
+// container.
+func validateEnvFile(env map[string]string, opts envFileOptions) error {
+	for _, k := range sortedEnvKeys(env) {
 		if k == "" || !utf8.ValidString(k) || strings.ContainsAny(k, "=\r\n\x00 \t") || (opts.rejectUnicodeNewlines && containsUnicodeNewline(k)) {
-			return nil, fmt.Errorf("invalid environment variable name")
+			return fmt.Errorf("invalid environment variable name")
 		}
 		v := env[k]
 		if !utf8.ValidString(v) {
-			return nil, fmt.Errorf("environment variable %s contains invalid UTF-8 bytes, which cannot be passed via --env-file", k)
+			return fmt.Errorf("environment variable %s contains invalid UTF-8 bytes, which cannot be passed via --env-file", k)
 		}
 		if strings.ContainsAny(v, "\r\n") {
-			return nil, fmt.Errorf("environment variable %s contains a newline, which cannot be passed via --env-file", k)
+			return fmt.Errorf("environment variable %s contains a newline, which cannot be passed via --env-file", k)
 		}
 		if strings.ContainsRune(v, 0) {
-			return nil, fmt.Errorf("environment variable %s contains a NUL byte, which cannot be passed via --env-file", k)
+			return fmt.Errorf("environment variable %s contains a NUL byte, which cannot be passed via --env-file", k)
 		}
 		if opts.rejectUnicodeNewlines && containsUnicodeNewline(v) {
-			return nil, fmt.Errorf("environment variable %s contains a Unicode newline character, which cannot be passed via Apple Containers --env-file", k)
+			return fmt.Errorf("environment variable %s contains a Unicode newline character, which cannot be passed via Apple Containers --env-file", k)
 		}
 		if len(k)+1+len(v) >= maxEnvFileLineBytes {
-			return nil, fmt.Errorf("environment variable %s exceeds the 64 KiB --env-file line limit", k)
+			return fmt.Errorf("environment variable %s exceeds the 64 KiB --env-file line limit", k)
 		}
+	}
+	return nil
+}
+
+// formatEnvFile serializes env into the line-oriented KEY=VALUE format accepted by
+// `docker --env-file` and Apple `container --env-file`. Keys are sorted for determinism.
+// Invalid UTF-8, newlines, NUL bytes, and lines >= 64 KiB are rejected with name-only errors
+// (never echoing variable values) by validateEnvFile, before any line is written.
+func formatEnvFile(env map[string]string, opts envFileOptions) ([]byte, error) {
+	if len(env) == 0 {
+		return nil, nil
+	}
+	if err := validateEnvFile(env, opts); err != nil {
+		return nil, err
+	}
+
+	var buf bytes.Buffer
+	for _, k := range sortedEnvKeys(env) {
 		buf.WriteString(k)
 		buf.WriteByte('=')
-		buf.WriteString(v)
+		buf.WriteString(env[k])
 		buf.WriteByte('\n')
 	}
 	return buf.Bytes(), nil
