@@ -192,6 +192,20 @@ func TestGenerateBase(t *testing.T) {
 			t.Error("expected CMD [\"bash\"] for default shell")
 		}
 	})
+
+	t.Run("pre-creates persisted state mountpoints as dev user", func(t *testing.T) {
+		dockerfile, err := GenerateBase([]string{"os/ubuntu", "ai/opencode"})
+		if err != nil {
+			t.Fatalf("GenerateBase() error = %v", err)
+		}
+		wantCmd := "RUN mkdir -p '/home/dev/.config/opencode' '/home/dev/.local/share/opencode'"
+		if !strings.Contains(dockerfile, wantCmd) {
+			t.Errorf("expected %q in base Dockerfile, got:\n%s", wantCmd, dockerfile)
+		}
+		if strings.Index(dockerfile, "USER dev") > strings.Index(dockerfile, wantCmd) {
+			t.Error("persist mkdir -p must run after USER dev")
+		}
+	})
 }
 
 func TestGenerateProject(t *testing.T) {
@@ -245,6 +259,20 @@ func TestGenerateProject(t *testing.T) {
 
 		if !strings.Contains(dockerfile, "# (no project-specific mods)") {
 			t.Error("expected comment about no project-specific mods")
+		}
+	})
+
+	t.Run("pre-creates persisted state mountpoints as dev user in project image", func(t *testing.T) {
+		dockerfile, err := GenerateProject([]string{"ai/opencode"}, []string{"os/ubuntu"})
+		if err != nil {
+			t.Fatalf("GenerateProject() error = %v", err)
+		}
+		wantCmd := "RUN mkdir -p '/home/dev/.config/opencode' '/home/dev/.local/share/opencode'"
+		if !strings.Contains(dockerfile, wantCmd) {
+			t.Errorf("expected %q in project Dockerfile, got:\n%s", wantCmd, dockerfile)
+		}
+		if strings.Index(dockerfile, "USER dev") > strings.Index(dockerfile, wantCmd) {
+			t.Error("persist mkdir -p must run after USER dev")
 		}
 	})
 }

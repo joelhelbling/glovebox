@@ -8,6 +8,8 @@ import (
 	"strings"
 
 	"github.com/joelhelbling/glovebox/internal/docker"
+	"github.com/joelhelbling/glovebox/internal/runtime"
+	agentstate "github.com/joelhelbling/glovebox/internal/state"
 	"github.com/spf13/cobra"
 )
 
@@ -87,11 +89,15 @@ func runDiff(cmd *cobra.Command, args []string) error {
 		return nil
 	}
 
-	// Use the shared filterNoise function
+	// Use the shared filterNoise function (excluding persisted state mountpoints)
 	allChanges := lines
 	workspacePath := "/" + filepath.Base(absPath)
 
-	meaningful := filterNoise(allChanges, workspacePath)
+	var persistPaths []string
+	if st, inspectErr := rt.InspectContainer(containerName); inspectErr == nil && st != nil && st.Exists {
+		persistPaths = agentstate.ParseMountPaths(st.Labels[runtime.PersistMountsLabel])
+	}
+	meaningful := filterNoiseWithMounts(allChanges, workspacePath, persistPaths)
 	noiseCount := len(allChanges) - len(meaningful)
 
 	// Categorize meaningful changes

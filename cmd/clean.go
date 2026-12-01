@@ -4,7 +4,9 @@ import (
 	"bufio"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/fatih/color"
@@ -142,10 +144,8 @@ func runClean(cmd *cobra.Command, args []string) error {
 
 	// Only remove project's isolated state if --include-state is set
 	if isolatedStateFound {
-		if err := os.RemoveAll(isolatedStateDir); err != nil {
-			yellow.Printf("Warning: could not remove isolated state %s: %v\n", collapsePath(isolatedStateDir), err)
-		} else {
-			green.Printf("Removed isolated state: %s\n", collapsePath(isolatedStateDir))
+		if err := removeStateDir(isolatedStateDir, "isolated state", green, yellow); err != nil {
+			return err
 		}
 	}
 
@@ -247,16 +247,54 @@ func cleanAllGlovebox(yellow, green, red *color.Color) error {
 
 	// Only remove ~/.glovebox/state/ when explicitly requested via --include-state
 	if cleanIncludeState && stateExists {
-		if err := os.RemoveAll(stateRoot); err != nil {
-			yellow.Printf("Warning: could not remove persisted state %s: %v\n", collapsePath(stateRoot), err)
-		} else {
-			green.Printf("Removed persisted state: %s\n", collapsePath(stateRoot))
+		if err := removeStateDir(stateRoot, "persisted state", green, yellow); err != nil {
+			return err
 		}
 	} else if stateExists {
 		fmt.Printf("Preserved persisted agent state at %s (pass --include-state to remove it).\n", collapsePath(stateRoot))
 	}
 
 	return nil
+}
+
+// removeStateDir deletes dir and, if any entries could not be removed (for example,
+// container-created files owned by UID 1000 on a host with a different UID), reports
+// the specific remaining paths and returns an error.
+func removeStateDir(dir, label string, green, yellow *color.Color) error {
+	err := os.RemoveAll(dir)
+	if err == nil {
+		green.Printf("Removed %s: %s\n", label, collapsePath(dir))
+		return nil
+	}
+
+	var remaining []string
+	_ = filepath.WalkDir(dir, func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			remaining = append(remaining, p)
+			return nil
+		}
+		if p != dir {
+			remaining = append(remaining, p)
+		}
+		return nil
+	})
+
+	yellow.Printf("Warning: could not completely remove %s at %s: %v\n", label, collapsePath(dir), err)
+	if len(remaining) > 0 {
+		yellow.Println("Remaining paths that could not be deleted:")
+		limit := len(remaining)
+		if limit > 10 {
+			limit = 10
+		}
+		for _, p := range remaining[:limit] {
+			fmt.Printf("  - %s\n", collapsePath(p))
+		}
+		if len(remaining) > limit {
+			fmt.Printf("  ... and %d more\n", len(remaining)-limit)
+		}
+		yellow.Printf("If files were created by container UID 1000 on a host with a different UID, remove them with: sudo rm -rf %s\n", dir)
+	}
+	return fmt.Errorf("could not completely remove %s at %s: %w", label, collapsePath(dir), err)
 }
 
 func findGloveboxImages() ([]string, error) {

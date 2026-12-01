@@ -2,6 +2,7 @@ package generator
 
 import (
 	"fmt"
+	"path"
 	"sort"
 	"strings"
 
@@ -110,6 +111,8 @@ func GenerateBase(modIDs []string) (string, error) {
 		}
 	}
 
+	writePersistMountpointStep(&b, mods)
+
 	// Working directory
 	b.WriteString("# Set working directory for mounted projects\n")
 	b.WriteString("WORKDIR /workspace\n\n")
@@ -205,11 +208,58 @@ func GenerateProject(modIDs []string, baseModIDs []string) (string, error) {
 		}
 	}
 
+	writePersistMountpointStep(&b, mods)
+
 	// Set working directory
 	b.WriteString("# Set working directory for mounted projects\n")
 	b.WriteString("WORKDIR /workspace\n")
 
 	return b.String(), nil
+}
+
+// collectPersistDirs gathers all normalized container persist directories declared by mods
+// (under /home/dev) sorted deterministically.
+func collectPersistDirs(mods []*mod.Mod) []string {
+	seen := make(map[string]bool)
+	var dirs []string
+	for _, m := range mods {
+		if m == nil {
+			continue
+		}
+		for _, raw := range m.Persist {
+			rel, err := mod.ValidatePersistPath(raw)
+			if err != nil {
+				continue
+			}
+			full := path.Join("/home/dev", rel)
+			if !seen[full] {
+				seen[full] = true
+				dirs = append(dirs, full)
+			}
+		}
+	}
+	sort.Strings(dirs)
+	return dirs
+}
+
+func shellSingleQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+// writePersistMountpointStep emits a `RUN mkdir -p ...` step as `USER dev` so nested
+// persist mountpoints (e.g. /home/dev/.local/share/opencode) and their parent directories
+// are created owned by dev:dev at image build time instead of as root:root at mount time.
+func writePersistMountpointStep(b *strings.Builder, mods []*mod.Mod) {
+	dirs := collectPersistDirs(mods)
+	if len(dirs) == 0 {
+		return
+	}
+	b.WriteString("# Create persisted state mountpoints as dev user\n")
+	b.WriteString("RUN mkdir -p")
+	for _, d := range dirs {
+		b.WriteString(" " + shellSingleQuote(d))
+	}
+	b.WriteString("\n\n")
 }
 
 // collectEnvVars gathers environment variables, later mods override earlier

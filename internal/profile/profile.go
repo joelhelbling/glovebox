@@ -371,22 +371,25 @@ func EffectivePassthroughEnv(projectDir string) ([]string, error) {
 }
 
 // EffectiveIsolateState reports whether state directories should be isolated for projectDir.
-// Checks the project profile first; falls back to the global profile if no project profile exists.
+// Returns true if EITHER the global profile (~/.glovebox/profile.yaml) OR the project
+// profile (.glovebox/profile.yaml) sets isolate_state: true. Because .glovebox/profile.yaml
+// lives inside the writable workspace mount, setting isolate_state: true in the global
+// profile enforces isolation for every project regardless of project profile contents.
 func EffectiveIsolateState(projectDir string) (bool, error) {
-	projectProfile, err := LoadProject(projectDir)
-	if err != nil {
-		return false, fmt.Errorf("loading project profile: %w", err)
-	}
-	if projectProfile != nil {
-		return projectProfile.IsolateState, nil
-	}
-
 	globalProfile, err := LoadGlobal()
 	if err != nil {
 		return false, fmt.Errorf("loading global profile: %w", err)
 	}
-	if globalProfile != nil {
-		return globalProfile.IsolateState, nil
+	if globalProfile != nil && globalProfile.IsolateState {
+		return true, nil
+	}
+
+	projectProfile, err := LoadProject(projectDir)
+	if err != nil {
+		return false, fmt.Errorf("loading project profile: %w", err)
+	}
+	if projectProfile != nil && projectProfile.IsolateState {
+		return true, nil
 	}
 	return false, nil
 }

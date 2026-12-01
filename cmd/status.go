@@ -264,8 +264,9 @@ func buildContainerSection(cwd string, rtErr error) ui.StatusSection {
 				changes, err := getContainerDiff(containerName)
 				if err == nil {
 					workspacePath := "/" + dirName
-					if len(summarizeChanges(changes, workspacePath)) > 0 {
-						filtered := filterNoise(changes, workspacePath)
+					persistPaths := agentstate.ParseMountPaths(state.Labels[runtime.PersistMountsLabel])
+					if len(summarizeChangesWithMounts(changes, workspacePath, persistPaths)) > 0 {
+						filtered := filterNoiseWithMounts(changes, workspacePath, persistPaths)
 						section.Items = append(section.Items,
 							ui.StatusItem{Label: "Changes", Value: fmt.Sprintf("%d uncommitted", len(filtered)), Status: ui.StatusWarning},
 						)

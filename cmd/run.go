@@ -250,6 +250,12 @@ func runRun(cmd *cobra.Command, args []string) error {
 			}
 			return err
 		}
+		if err := verifyStateMountsBeforeRun(stateMounts); err != nil {
+			if cmd != nil {
+				cmd.SilenceUsage = true
+			}
+			return err
+		}
 
 		banner := ui.NewBanner()
 		chatterBlock(banner.Render(ui.BannerInfo{
@@ -265,6 +271,7 @@ func runRun(cmd *cobra.Command, args []string) error {
 
 		printProfileDriftWarnings(absPath)
 		printEnvWarnings(envRes)
+		printStateUIDWarning(stateMounts)
 
 		// Ephemeral containers are removed by the runtime, so there is no container left to
 		// summarize afterwards - just mirror the command's exit status.
@@ -344,6 +351,12 @@ func runRun(cmd *cobra.Command, args []string) error {
 			}
 			return err
 		}
+		if err := verifyStateMountsBeforeRun(stateMounts); err != nil {
+			if cmd != nil {
+				cmd.SilenceUsage = true
+			}
+			return err
+		}
 	}
 
 	// Display the banner
@@ -362,6 +375,9 @@ func runRun(cmd *cobra.Command, args []string) error {
 	// Print non-blocking profile drift and env-file safety warnings
 	printProfileDriftWarnings(absPath)
 	printEnvWarnings(envRes)
+	if !state.Exists {
+		printStateUIDWarning(stateMounts)
+	}
 
 	// Print stale container warnings for existing containers (not freshly recreated)
 	if state.Exists && !runFresh {
@@ -379,7 +395,12 @@ func runRun(cmd *cobra.Command, args []string) error {
 				cDrift.FormatEnvSummary(),
 			)))
 		}
-		if cDrift.HasStateDrift() {
+		if cDrift.StateErr != nil {
+			chatterBlock(prompt.RenderWarning(fmt.Sprintf(
+				`Could not check persisted state mounts: %v`,
+				cDrift.StateErr,
+			)))
+		} else if cDrift.HasStateDrift() {
 			chatterBlock(prompt.RenderWarning(fmt.Sprintf(
 				`Container persisted state mounts are out of date (%s). Run "glovebox run --fresh" or "glovebox reset" to recreate it.`,
 				cDrift.FormatStateSummary(),
@@ -476,7 +497,7 @@ func confirmFreshDiscard(containerName, workspacePath string) error {
 			return nil
 		}
 
-		summary := summarizeChanges(changes, workspacePath)
+		summary := summarizeChangesWithMounts(changes, workspacePath, containerPersistMountPaths(containerName))
 		if len(summary) == 0 {
 			return nil
 		}
@@ -700,8 +721,8 @@ func handlePostExit(containerName, imageName, workspacePath string) error {
 		return nil
 	}
 
-	// Filter and summarize changes
-	summary := summarizeChanges(changes, workspacePath)
+	// Filter and summarize changes (excluding persisted state mountpoints)
+	summary := summarizeChangesWithMounts(changes, workspacePath, containerPersistMountPaths(containerName))
 
 	// Display the exit summary (with or without changes)
 	prompt := ui.NewPrompt()
@@ -840,6 +861,30 @@ func isWorkspacePath(path, workspacePath string) bool {
 // filterNoise takes all changes and returns only meaningful ones.
 // It automatically filters parent directories if all their descendants are noise.
 func filterNoise(changes []string, workspacePath string) []string {
+	return filterNoiseWithMounts(changes, workspacePath, nil)
+}
+
+// filterNoiseWithMounts filters shell/cache noise as well as container-layer mountpoint
+// entries created by Docker when bind-mounting persisted state directories (and any
+// intermediate parent directories created solely to hold those mountpoints).
+func filterNoiseWithMounts(changes []string, workspacePath string, persistMountPaths []string) []string {
+	mountPathSet := make(map[string]bool, len(persistMountPaths))
+	mountParentSet := make(map[string]bool)
+	for _, mp := range persistMountPaths {
+		cleaned := strings.TrimRight(mp, "/")
+		if cleaned == "" {
+			continue
+		}
+		mountPathSet[cleaned] = true
+		parts := strings.Split(cleaned, "/")
+		for i := 2; i < len(parts); i++ {
+			anc := strings.Join(parts[:i], "/")
+			if anc != "" && anc != "/home" && anc != "/home/dev" {
+				mountParentSet[anc] = true
+			}
+		}
+	}
+
 	// First pass: identify all noisy file paths
 	noisyPaths := make(map[string]bool)
 	allPaths := make(map[string]string) // path -> change type
@@ -859,7 +904,7 @@ func filterNoise(changes []string, workspacePath string) []string {
 
 		allPaths[path] = changeType
 
-		if isNoiseEntry(changeType, path) {
+		if isNoiseEntry(changeType, path) || (mountPathSet[path] && (changeType == "A" || changeType == "C")) {
 			noisyPaths[path] = true
 		}
 	}
@@ -868,8 +913,8 @@ func filterNoise(changes []string, workspacePath string) []string {
 	// - "C" (changed) ancestor dirs are marked noisy because Docker marks parent dirs
 	//   changed whenever a child is written.
 	// - "A" (added) ancestor dirs are marked noisy ONLY for known home XDG/shell parent
-	//   directories (homeNoiseAddedParentDirs) when every recorded descendant beneath
-	//   them is noisy (e.g. ~/.local/share created solely for fish_history).
+	//   directories (homeNoiseAddedParentDirs) or parent dirs of persisted state mountpoints
+	//   when every recorded descendant beneath them is noisy.
 	addedAncestors := make(map[string]bool)
 	for noisyPath := range noisyPaths {
 		parts := strings.Split(noisyPath, "/")
@@ -884,7 +929,7 @@ func filterNoise(changes []string, workspacePath string) []string {
 			}
 			if changeType == "C" {
 				noisyPaths[parentPath] = true
-			} else if changeType == "A" && homeNoiseAddedParentDirs[parentPath] {
+			} else if changeType == "A" && (homeNoiseAddedParentDirs[parentPath] || mountParentSet[parentPath]) {
 				addedAncestors[parentPath] = true
 			}
 		}
@@ -943,8 +988,14 @@ func isNoiseChange(path string) bool {
 // summarizeChanges filters and summarizes container changes for display.
 // Returns nil if only noise changes were detected.
 func summarizeChanges(changes []string, workspacePath string) []string {
+	return summarizeChangesWithMounts(changes, workspacePath, nil)
+}
+
+// summarizeChangesWithMounts filters noise (including persisted state mountpoints) and
+// summarizes remaining container changes for display.
+func summarizeChangesWithMounts(changes []string, workspacePath string, persistMountPaths []string) []string {
 	// Filter out noise first
-	meaningful := filterNoise(changes, workspacePath)
+	meaningful := filterNoiseWithMounts(changes, workspacePath, persistMountPaths)
 	if len(meaningful) == 0 {
 		return nil
 	}

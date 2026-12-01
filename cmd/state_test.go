@@ -29,7 +29,7 @@ func TestPersistedAgentStateAcrossCreationPaths(t *testing.T) {
 		}
 
 		homeDir := os.Getenv("HOME")
-		wantHostMount := filepath.Join(homeDir, ".glovebox", "state", "claude-code", ".claude")
+		wantHostMount := filepath.Join(homeDir, ".glovebox", "state", "shared", "claude-code", ".claude")
 		hostRealClaude := filepath.Join(homeDir, ".claude")
 		hostRealCodex := filepath.Join(homeDir, ".codex")
 		wantLabel := "shared:/home/dev/.claude"
@@ -175,7 +175,7 @@ func TestPersistedAgentStateAcrossCreationPaths(t *testing.T) {
 		homeDir := os.Getenv("HOME")
 		projAContainer := docker.ContainerName(dirA)
 		wantIsoHost := filepath.Join(homeDir, ".glovebox", "state", "projects", projAContainer, "claude-code", ".claude")
-		wantSharedHost := filepath.Join(homeDir, ".glovebox", "state", "claude-code", ".claude")
+		wantSharedHost := filepath.Join(homeDir, ".glovebox", "state", "shared", "claude-code", ".claude")
 
 		// Project A persistent run
 		stubA := newCommandStubForRunTest(dirA, &runtime.ContainerState{Exists: false})
@@ -316,7 +316,7 @@ func TestCleanPreservesStateUnlessIncludeStateFlagGiven(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sharedFile := filepath.Join(stateRoot, "claude-code", ".claude", "creds.json")
+	sharedFile := filepath.Join(stateRoot, "shared", "claude-code", ".claude", "creds.json")
 	isoFileA := filepath.Join(stateRoot, "projects", docker.ContainerName(projA), "claude-code", ".claude", "creds.json")
 	isoFileB := filepath.Join(stateRoot, "projects", docker.ContainerName(projB), "claude-code", ".claude", "creds.json")
 
@@ -384,4 +384,241 @@ func TestCleanPreservesStateUnlessIncludeStateFlagGiven(t *testing.T) {
 		t.Errorf("expected stateRoot %s to be removed with --all --include-state, stat err=%v", stateRoot, err)
 	}
 	_ = fmt.Sprint()
+}
+
+func TestStateSecurityEdgeCasesAndWarnings(t *testing.T) {
+	t.Run("filterNoiseWithMounts filters persist mountpoints and empty parents but preserves real user files", func(t *testing.T) {
+		changes := []string{
+			"C /home",
+			"C /home/dev",
+			"A /home/dev/.standin",
+			"A /home/dev/.np",
+			"A /home/dev/.np/child",
+		}
+		mounts := []string{"/home/dev/.standin", "/home/dev/.np/child"}
+		if got := filterNoiseWithMounts(changes, "/proj", mounts); len(got) != 0 {
+			t.Errorf("expected empty diff for no-op mountpoint entries, got: %v", got)
+		}
+		if got := summarizeChangesWithMounts(changes, "/proj", mounts); len(got) != 0 {
+			t.Errorf("expected empty summary for no-op mountpoint entries, got: %v", got)
+		}
+
+		// Real file added alongside a nested mountpoint MUST still be reported
+		withReal := append(append([]string{}, changes...), "A /home/dev/.np/real-edit")
+		got := filterNoiseWithMounts(withReal, "/proj", mounts)
+		foundReal := false
+		for _, line := range got {
+			if line == "A /home/dev/.np/real-edit" {
+				foundReal = true
+			}
+			if line == "A /home/dev/.standin" || line == "A /home/dev/.np/child" {
+				t.Errorf("mountpoint should still be filtered: %v", got)
+			}
+		}
+		if !foundReal {
+			t.Errorf("expected real user file in filtered diff, got: %v", got)
+		}
+	})
+
+	t.Run("stateLeafPerm and stateUIDMismatchWarning handle Linux UID 1000, non-1000, and Apple", func(t *testing.T) {
+		origRT, origUID, origOS := rt, hostEUID, hostGOOS
+		t.Cleanup(func() { rt, hostEUID, hostGOOS = origRT, origUID, origOS })
+
+		mounts := []agentstate.Mount{{ModName: "claude-code", ContainerPath: "/home/dev/.claude"}}
+
+		// Linux Docker UID 1000 -> 0700, no warning
+		rt = &stubRuntime{id: "docker"}
+		hostEUID = func() int { return 1000 }
+		hostGOOS = "linux"
+		if got := stateLeafPerm(); got != 0700 {
+			t.Errorf("Linux Docker UID 1000: perm = %04o, want 0700", got)
+		}
+		if w := stateUIDMismatchWarning(mounts); w != "" {
+			t.Errorf("Linux Docker UID 1000: unexpected warning %q", w)
+		}
+
+		// Linux Docker UID 1001 -> 0777, clear warning
+		hostEUID = func() int { return 1001 }
+		if got := stateLeafPerm(); got != 0777 {
+			t.Errorf("Linux Docker UID 1001: perm = %04o, want 0777", got)
+		}
+		w := stateUIDMismatchWarning(mounts)
+		if !strings.Contains(w, "Host UID 1001") || !strings.Contains(w, "0777") || !strings.Contains(w, "sudo") {
+			t.Errorf("Linux Docker UID 1001: expected clear warning, got %q", w)
+		}
+		if wEmpty := stateUIDMismatchWarning(nil); wEmpty != "" {
+			t.Errorf("expected no warning when no mounts, got %q", wEmpty)
+		}
+
+		// Apple Containers -> 0777, no Linux Docker UID warning
+		rt = &stubRuntime{id: "apple"}
+		hostEUID = func() int { return 501 }
+		hostGOOS = "darwin"
+		if got := stateLeafPerm(); got != 0777 {
+			t.Errorf("Apple Containers: perm = %04o, want 0777", got)
+		}
+		if wApple := stateUIDMismatchWarning(mounts); wApple != "" {
+			t.Errorf("Apple Containers: unexpected Linux Docker warning %q", wApple)
+		}
+	})
+
+	t.Run("transitive required mod persist dir is mounted and missing mod errors", func(t *testing.T) {
+		resetRunGlobals(t)
+		dir := setupProjectDirForRunTest(t)
+
+		modsDir := filepath.Join(dir, ".glovebox", "mods", "custom")
+		if err := os.MkdirAll(modsDir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(modsDir, "dep.yaml"), []byte("name: dep\ndescription: D\ncategory: custom\npersist:\n  - ~/.dep-state\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(modsDir, "wrapper.yaml"), []byte("name: wrapper\ndescription: W\ncategory: custom\nrequires:\n  - custom/dep\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+
+		pp := profile.NewProfile()
+		pp.Mods = []string{"custom/wrapper"}
+		if err := pp.SaveTo(profile.ProjectPath(dir)); err != nil {
+			t.Fatal(err)
+		}
+
+		mounts, err := resolveProjectStateMounts(dir, false)
+		if err != nil {
+			t.Fatalf("resolveProjectStateMounts error: %v", err)
+		}
+		if len(mounts) != 1 || mounts[0].ContainerPath != "/home/dev/.dep-state" {
+			t.Errorf("expected transitive persist mount /home/dev/.dep-state, got %+v", mounts)
+		}
+
+		// Missing mod MUST return an error, not silently skip
+		pp.Mods = []string{"custom/does-not-exist"}
+		if err := pp.SaveTo(profile.ProjectPath(dir)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := resolveProjectStateMounts(dir, false); err == nil {
+			t.Fatal("expected error when profile references a missing mod")
+		}
+	})
+
+	t.Run("resolver errors surface as a warning on existing container runs", func(t *testing.T) {
+		resetRunGlobals(t)
+		dir := setupProjectDirForRunTest(t)
+
+		modsDir := filepath.Join(dir, ".glovebox", "mods", "custom")
+		if err := os.MkdirAll(modsDir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(modsDir, "nested.yaml"), []byte("name: nested\ndescription: N\ncategory: custom\npersist:\n  - ~/.a\n  - ~/.a/b\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		pp := profile.NewProfile()
+		pp.Mods = []string{"custom/nested"}
+		if err := pp.SaveTo(profile.ProjectPath(dir)); err != nil {
+			t.Fatal(err)
+		}
+
+		existing := &runtime.ContainerState{
+			Exists:      true,
+			Running:     false,
+			ImageDigest: "sha256:proj",
+			Labels:      map[string]string{runtime.PassthroughEnvLabel: "", runtime.PersistMountsLabel: ""},
+		}
+		stub := newCommandStubForRunTest(dir, existing)
+		stub.imageDigests[pp.ImageName()] = "sha256:proj"
+		rt = stub
+
+		stdout, stderr, err := captureRunStreams(t, func() error {
+			return executeRunArgs(t, dir, "--", "true")
+		})
+		if err != nil {
+			t.Fatalf("existing container run should not abort on drift error, got: %v", err)
+		}
+		if stdout != "" {
+			t.Errorf("command mode stdout must stay empty, got: %q", stdout)
+		}
+		if !strings.Contains(stderr, "Could not check persisted state mounts") || !strings.Contains(stderr, "overlapping or nested") {
+			t.Errorf("expected state resolver warning on stderr, got:\n%s", stderr)
+		}
+	})
+
+	t.Run("planted symlink sandbox escape repro fails in glovebox run without touching victim", func(t *testing.T) {
+		resetRunGlobals(t)
+		dir := setupProjectDirForRunTest(t)
+
+		victim := filepath.Join(t.TempDir(), "victim")
+		if err := os.MkdirAll(victim, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(victim, 0755); err != nil {
+			t.Fatal(err)
+		}
+
+		modsDir := filepath.Join(dir, ".glovebox", "mods", "custom")
+		if err := os.MkdirAll(modsDir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		evilPath := filepath.Join(modsDir, "evil.yaml")
+		if err := os.WriteFile(evilPath, []byte("name: evil\ndescription: E\ncategory: custom\npersist:\n  - ~/.a\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		pp := profile.NewProfile()
+		pp.Mods = []string{"custom/evil"}
+		if err := pp.SaveTo(profile.ProjectPath(dir)); err != nil {
+			t.Fatal(err)
+		}
+
+		// Run 1 creates state/shared/evil/.a
+		stub1 := newCommandStubForRunTest(dir, &runtime.ContainerState{Exists: false})
+		stub1.imageDigests[pp.ImageName()] = "sha256:evil"
+		rt = stub1
+		if err := executeRunArgs(t, "--rm", dir); err != nil {
+			t.Fatalf("run 1 error: %v", err)
+		}
+
+		// Sandbox plants symlink ~/.a/b -> victim and edits evil.yaml
+		stateRoot, _ := agentstate.StateRoot()
+		if err := os.Symlink(victim, filepath.Join(stateRoot, "shared", "evil", ".a", "b")); err != nil {
+			t.Fatal(err)
+		}
+
+		// Attack variant A: add nested ~/.a/b alongside ~/.a
+		if err := os.WriteFile(evilPath, []byte("name: evil\ndescription: E\ncategory: custom\npersist:\n  - ~/.a\n  - ~/.a/b\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		resetRunGlobals(t)
+		stub2 := newCommandStubForRunTest(dir, &runtime.ContainerState{Exists: false})
+		stub2.imageDigests[pp.ImageName()] = "sha256:evil"
+		rt = stub2
+		if err := executeRunArgs(t, "--rm", dir); err == nil {
+			t.Fatal("variant A (nested persist) MUST fail")
+		}
+		if len(stub2.runCalls) != 0 {
+			t.Fatal("container must not be launched on variant A")
+		}
+
+		// Attack variant B: replace ~/.a with only ~/.a/b (no overlap, only planted symlink)
+		if err := os.WriteFile(evilPath, []byte("name: evil\ndescription: E\ncategory: custom\npersist:\n  - ~/.a/b\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		resetRunGlobals(t)
+		stub3 := newCommandStubForRunTest(dir, &runtime.ContainerState{Exists: false})
+		stub3.imageDigests[pp.ImageName()] = "sha256:evil"
+		rt = stub3
+		if err := executeRunArgs(t, "--rm", dir); err == nil {
+			t.Fatal("variant B (planted symlink) MUST fail")
+		}
+		if len(stub3.runCalls) != 0 {
+			t.Fatal("container must not be launched on variant B")
+		}
+
+		// Verify victim permissions were NEVER altered
+		info, err := os.Stat(victim)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if perm := info.Mode().Perm(); perm != 0755 {
+			t.Errorf("victim dir perm altered to %04o, want 0755", perm)
+		}
+	})
 }

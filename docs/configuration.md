@@ -146,8 +146,8 @@ AI coding assistant mods can declare `persist:` directories (such as `~/.claude`
 
 ### How It Works
 
-- **Shared by default:** Each declared directory is backed by a host directory under `~/.glovebox/state/<mod-name>/<path>` (with `~/.glovebox/state` and all parent directories created owner-only at `0700`) and bind-mounted into the container at `/home/dev/<path>`. Log in once in any container and every later container is already logged in.
-- **Per-project isolation:** Set `isolate_state: true` in `.glovebox/profile.yaml` to scope that project's mounts under `~/.glovebox/state/projects/<container-name>/<mod-name>/<path>` instead of the shared directory:
+- **Shared by default:** Each declared directory is backed by a host directory under `~/.glovebox/state/shared/<mod-name>/<path>` (with `~/.glovebox/state` and all parent directories created owner-only at `0700` without following symlinks) and bind-mounted into the container at `/home/dev/<path>`. Log in once in any container and every later container is already logged in.
+- **Per-project and global isolation:** Set `isolate_state: true` in `.glovebox/profile.yaml` to scope a single project's mounts under `~/.glovebox/state/projects/<container-name>/<mod-name>/<path>` instead of `~/.glovebox/state/shared/`, or set `isolate_state: true` in your **global** `~/.glovebox/profile.yaml` to force per-project isolation for **every** project:
 
   ```yaml
   version: 1
@@ -156,14 +156,16 @@ AI coding assistant mods can declare `persist:` directories (such as `~/.claude`
     - ai/claude-code
   ```
 
+- **Rebuilding existing images:** `ai/claude-code` sets `CLAUDE_CONFIG_DIR=/home/dev/.claude` inside the image, and image builds pre-create persisted mountpoints as the `dev` user. If you built images before this feature existed, run `glovebox build --base` (and `glovebox build` for project images) followed by `glovebox run --fresh` so `CLAUDE_CONFIG_DIR` and `dev`-owned mountpoints take effect.
 - **Visibility and cleanup:** `glovebox status` lists persisted paths and whether they are `shared` or `isolated`, and warns (alongside `glovebox run`) if an existing container's mounts do not reflect current mod declarations or `isolate_state` changes (recreate with `glovebox run --fresh` or `glovebox reset`). `glovebox clean --all` preserves `~/.glovebox/state/` unless `--include-state` is explicitly passed.
-- **Directories only:** `persist:` entries must be directories inside the container user's home directory (`~/...` or `/home/dev/...`). Single files, `..` traversal, and paths outside home are rejected because agents commonly update credentials via atomic write-then-rename.
+- **Directories only:** `persist:` entries must be directories inside the container user's home directory (`~/...` or `/home/dev/...`) and must not overlap or nest, contain `..`, `:`, or `,`, or point to symlinks. Agents commonly update credentials via atomic write-then-rename, which fails on single-file bind mounts.
+- **Permissions and UID ownership:** `~/.glovebox/state` and all intermediate parent directories are always kept `0700` (owner-only on the host). On Linux Docker when your host UID matches container `dev` UID `1000`, the mounted leaf directory is also `0700`. On Apple Containers (where VirtioFS exposes host files without `uidmap`) and on Linux Docker when your host UID is not `1000`, the mounted leaf directory uses `0777` inside the `0700` parent tree so `dev` (UID `1000`) can write. On Linux Docker with host UID != `1000`, files created inside the container will be owned by UID `1000` on the host and may require `sudo` to read or remove (Glovebox prints a warning on container creation and `glovebox clean --include-state` reports any remaining paths).
 - **Never mounts host agent directories:** Glovebox **never** mounts your host's real `~/.claude`, `~/.codex`, `~/.gemini`, etc. On macOS some agents keep credentials in the Keychain anyway, and those host directories contain settings, hooks, and MCP configurations that host agents execute—mounting them read-write would let sandboxed code execute on the host.
 
 ### Security Notes
 
 - **Sandbox read/write access:** Anything mounted into a container is readable and writable by everything that runs inside the sandbox.
-- **Shared state blast radius:** With shared state (the default), a login is available to every project's container, and one container can modify agent settings or state that other containers load. Set `isolate_state: true` in `.glovebox/profile.yaml` when working with untrusted code that should not see or alter your shared agent state.
+- **Shared state blast radius and untrusted projects:** With shared state (the default), a login is available to every project's container, and one container can modify agent settings or state that other containers load. Because `.glovebox/profile.yaml` lives inside the writable workspace mount, code inside an untrusted container could edit `.glovebox/profile.yaml` to flip `isolate_state` back to `false` for future `--fresh`/`--rm` runs. To enforce isolation against untrusted projects, set `isolate_state: true` in your **global** `~/.glovebox/profile.yaml` (which is not mounted into the container)—global `isolate_state: true` overrides any project profile setting.
 - **Scope of exposure:** Persisting state does not change what a container can reach once you have logged in inside it; it changes how widely one login is shared across containers.
 
 ## Runtime Selection (`GLOVEBOX_RUNTIME`)

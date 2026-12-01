@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 
 	"github.com/joelhelbling/glovebox/internal/mod"
 	"github.com/joelhelbling/glovebox/internal/profile"
@@ -64,15 +65,17 @@ func validatePathSegment(kind, seg string) error {
 	if seg == "" || seg == "." || seg == ".." {
 		return fmt.Errorf("invalid %s %q", kind, seg)
 	}
-	if strings.ContainsAny(seg, `/\`) || strings.Contains(seg, "..") || strings.ContainsRune(seg, 0) {
+	if strings.ContainsAny(seg, `/\:,`) || strings.ContainsRune(seg, 0) {
 		return fmt.Errorf("invalid %s %q", kind, seg)
 	}
 	return nil
 }
 
 // Resolve computes the persisted state mounts for mods.
-// Host paths are guaranteed to resolve strictly beneath stateRoot (never to the host's
-// own agent directories such as ~/.claude or ~/.codex).
+// Shared mounts live under <stateRoot>/shared/<mod>/<path> and isolated mounts live under
+// <stateRoot>/projects/<container>/<mod>/<path>, keeping the two namespaces structurally
+// disjoint. Overlapping/nested persist paths (on either the container or host side) and
+// any symlink under stateRoot are rejected.
 func Resolve(mods []*mod.Mod, opts ResolveOptions) ([]Mount, error) {
 	stateRoot := opts.StateRoot
 	if stateRoot == "" {
@@ -117,11 +120,11 @@ func Resolve(mods []*mod.Mod, opts ResolveOptions) ([]Mount, error) {
 			if opts.Isolate {
 				hostPath = filepath.Join(absRoot, "projects", opts.ContainerName, modName, relOS)
 			} else {
-				hostPath = filepath.Join(absRoot, modName, relOS)
+				hostPath = filepath.Join(absRoot, "shared", modName, relOS)
 			}
 			hostPath = filepath.Clean(hostPath)
 
-			// Hard containment guarantee: hostPath must stay strictly beneath absRoot.
+			// Hard lexical containment check: hostPath must stay strictly beneath absRoot.
 			relCheck, err := filepath.Rel(absRoot, hostPath)
 			if err != nil || relCheck == "." || relCheck == ".." || strings.HasPrefix(relCheck, ".."+string(filepath.Separator)) || filepath.IsAbs(relCheck) {
 				return nil, fmt.Errorf("state path %q escapes state root %q", hostPath, absRoot)
@@ -153,13 +156,51 @@ func Resolve(mods []*mod.Mod, opts ResolveOptions) ([]Mount, error) {
 		return mounts[i].ContainerPath < mounts[j].ContainerPath
 	})
 
+	// Reject overlapping or nested persist paths on BOTH container and host sides so no
+	// mount's path component can live inside another container-writable state directory.
+	if err := checkOverlappingMounts(mounts); err != nil {
+		return nil, err
+	}
+
 	if opts.CreateDirs && len(mounts) > 0 {
 		if err := EnsureDirsWithMode(absRoot, mounts, opts.LeafPerm); err != nil {
 			return nil, err
 		}
+	} else if len(mounts) > 0 {
+		// Even without creating directories, refuse any pre-existing symlink or non-dir
+		// along the path under absRoot.
+		for _, m := range mounts {
+			if err := verifyExistingPathNoSymlinks(absRoot, m.HostPath); err != nil {
+				return nil, err
+			}
+		}
 	}
 
 	return mounts, nil
+}
+
+func checkOverlappingMounts(mounts []Mount) error {
+	for i := 0; i < len(mounts); i++ {
+		for j := i + 1; j < len(mounts); j++ {
+			a, b := mounts[i], mounts[j]
+			if pathsOverlapSlash(a.ContainerPath, b.ContainerPath) {
+				return fmt.Errorf("overlapping or nested persist paths %q and %q are not allowed", a.ContainerPath, b.ContainerPath)
+			}
+			if pathsOverlapOS(a.HostPath, b.HostPath) {
+				return fmt.Errorf("overlapping or nested state host paths for %q and %q are not allowed", a.ContainerPath, b.ContainerPath)
+			}
+		}
+	}
+	return nil
+}
+
+func pathsOverlapSlash(a, b string) bool {
+	return a == b || strings.HasPrefix(b, a+"/") || strings.HasPrefix(a, b+"/")
+}
+
+func pathsOverlapOS(a, b string) bool {
+	sep := string(filepath.Separator)
+	return a == b || strings.HasPrefix(b, a+sep) || strings.HasPrefix(a, b+sep)
 }
 
 // EnsureDirs creates stateRoot and each mount's host directory (plus intermediate
@@ -169,10 +210,10 @@ func EnsureDirs(stateRoot string, mounts []Mount) error {
 }
 
 // EnsureDirsWithMode creates stateRoot and all intermediate subdirectories under stateRoot
-// with owner-only (0700) permissions, and sets leafPerm (defaulting to 0700) on each
-// mounted leaf directory. Keeping stateRoot and intermediate parents at 0700 ensures no
-// other local host user can traverse into the state tree even when a non-0700 leaf mode
-// is required for container UID mapping (e.g., Apple Containers VirtioFS or non-1000 host UID).
+// component-by-component without following symlinks, sets 0700 on stateRoot and all
+// intermediate parents, applies leafPerm (defaulting to 0700) via fchmod on an O_NOFOLLOW
+// directory descriptor for each mounted leaf directory, and verifies post-EvalSymlinks
+// containment for every mount.
 func EnsureDirsWithMode(stateRoot string, mounts []Mount, leafPerm os.FileMode) error {
 	if len(mounts) == 0 {
 		return nil
@@ -186,17 +227,22 @@ func EnsureDirsWithMode(stateRoot string, mounts []Mount, leafPerm os.FileMode) 
 	}
 	absRoot = filepath.Clean(absRoot)
 
-	if err := mkdirWithMode(absRoot, 0700); err != nil {
+	// Ensure the parent directory of stateRoot (e.g. ~/.glovebox) exists, then create or
+	// verify stateRoot itself without following symlinks.
+	if parent := filepath.Dir(absRoot); parent != absRoot {
+		if err := os.MkdirAll(parent, 0755); err != nil {
+			return fmt.Errorf("creating parent directory %s: %w", parent, err)
+		}
+	}
+	if err := ensureDirNoFollow(absRoot, 0700); err != nil {
 		return err
 	}
 
 	for _, m := range mounts {
 		rel, err := filepath.Rel(absRoot, m.HostPath)
-		if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
 			return fmt.Errorf("refusing to create state directory %q outside %q", m.HostPath, absRoot)
 		}
-		// Create each directory component under absRoot with 0700 permissions, applying
-		// leafPerm only on the final mounted directory so umask cannot widen parent dirs.
 		segs := strings.Split(filepath.ToSlash(rel), "/")
 		cur := absRoot
 		for i, seg := range segs {
@@ -205,20 +251,127 @@ func EnsureDirsWithMode(stateRoot string, mounts []Mount, leafPerm os.FileMode) 
 			if i == len(segs)-1 {
 				mode = leafPerm
 			}
-			if err := mkdirWithMode(cur, mode); err != nil {
+			if err := ensureDirNoFollow(cur, mode); err != nil {
 				return err
 			}
+		}
+		if err := VerifyMountContainment(absRoot, m.HostPath); err != nil {
+			return err
 		}
 	}
 	return nil
 }
 
-func mkdirWithMode(dir string, mode os.FileMode) error {
-	if err := os.MkdirAll(dir, mode); err != nil {
-		return fmt.Errorf("creating state directory %s: %w", dir, err)
+// ensureDirNoFollow verifies path is a real non-symlink directory (creating it via Mkdir
+// if absent) and applies mode via fchmod on an O_DIRECTORY|O_NOFOLLOW file descriptor so
+// symlinks are never followed or chmodded.
+func ensureDirNoFollow(dir string, mode os.FileMode) error {
+	info, err := os.Lstat(dir)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			return fmt.Errorf("inspecting state directory %s: %w", dir, err)
+		}
+		if mkErr := os.Mkdir(dir, mode); mkErr != nil && !os.IsExist(mkErr) {
+			return fmt.Errorf("creating state directory %s: %w", dir, mkErr)
+		}
+	} else {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing to use symlink in state directory: %s", dir)
+		}
+		if !info.IsDir() {
+			return fmt.Errorf("state path is not a directory: %s", dir)
+		}
 	}
-	if err := os.Chmod(dir, mode); err != nil {
+
+	fd, err := syscall.Open(dir, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return fmt.Errorf("refusing to open state directory %s (symlink or non-directory): %w", dir, err)
+	}
+	defer syscall.Close(fd)
+
+	if err := syscall.Fchmod(fd, uint32(mode.Perm())); err != nil {
 		return fmt.Errorf("setting permissions on state directory %s: %w", dir, err)
+	}
+	return nil
+}
+
+// verifyExistingPathNoSymlinks inspects absRoot and every existing path component from
+// absRoot down to target with Lstat, rejecting any symlink or non-directory.
+func verifyExistingPathNoSymlinks(absRoot, target string) error {
+	if info, err := os.Lstat(absRoot); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing to use symlink as state root: %s", absRoot)
+		}
+		if !info.IsDir() {
+			return fmt.Errorf("state root is not a directory: %s", absRoot)
+		}
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("inspecting state root %s: %w", absRoot, err)
+	}
+
+	rel, err := filepath.Rel(absRoot, target)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return fmt.Errorf("state path %q escapes state root %q", target, absRoot)
+	}
+	cur := absRoot
+	for _, seg := range strings.Split(filepath.ToSlash(rel), "/") {
+		cur = filepath.Join(cur, seg)
+		info, err := os.Lstat(cur)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return nil
+			}
+			return fmt.Errorf("inspecting state path %s: %w", cur, err)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing to use symlink in state directory: %s", cur)
+		}
+		if !info.IsDir() {
+			return fmt.Errorf("state path is not a directory: %s", cur)
+		}
+	}
+	return nil
+}
+
+// VerifyMountContainment verifies immediately before mounting that hostPath exists as a
+// real directory, contains no symlinks anywhere beneath stateRoot, and resolves via
+// EvalSymlinks strictly inside the resolved stateRoot at the exact expected relative path.
+func VerifyMountContainment(stateRoot, hostPath string) error {
+	absRoot, err := filepath.Abs(stateRoot)
+	if err != nil {
+		return fmt.Errorf("resolving state root: %w", err)
+	}
+	absRoot = filepath.Clean(absRoot)
+	absHost, err := filepath.Abs(hostPath)
+	if err != nil {
+		return fmt.Errorf("resolving state path: %w", err)
+	}
+	absHost = filepath.Clean(absHost)
+
+	if err := verifyExistingPathNoSymlinks(absRoot, absHost); err != nil {
+		return err
+	}
+
+	lexRel, err := filepath.Rel(absRoot, absHost)
+	if err != nil || lexRel == "." || lexRel == ".." || strings.HasPrefix(lexRel, ".."+string(filepath.Separator)) || filepath.IsAbs(lexRel) {
+		return fmt.Errorf("state path %q escapes state root %q", absHost, absRoot)
+	}
+
+	realRoot, err := filepath.EvalSymlinks(absRoot)
+	if err != nil {
+		return fmt.Errorf("resolving symlinks for state root %s: %w", absRoot, err)
+	}
+	realHost, err := filepath.EvalSymlinks(absHost)
+	if err != nil {
+		return fmt.Errorf("resolving symlinks for state path %s: %w", absHost, err)
+	}
+
+	realRel, err := filepath.Rel(realRoot, realHost)
+	if err != nil || realRel == "." || realRel == ".." || strings.HasPrefix(realRel, ".."+string(filepath.Separator)) || filepath.IsAbs(realRel) {
+		return fmt.Errorf("resolved state path %q escapes state root %q", realHost, realRoot)
+	}
+	if realRel != lexRel {
+		return fmt.Errorf("state path %q resolved unexpectedly to %q (symlink redirection detected)", absHost, realHost)
 	}
 	return nil
 }
@@ -246,6 +399,42 @@ func BannerEntries(mounts []Mount) []string {
 		out[i] = fmt.Sprintf("%s (%s)", DisplayContainerPath(m.ContainerPath), mode)
 	}
 	return out
+}
+
+// MountPaths returns the sorted list of container mount paths from mounts.
+func MountPaths(mounts []Mount) []string {
+	if len(mounts) == 0 {
+		return nil
+	}
+	paths := make([]string, len(mounts))
+	for i, m := range mounts {
+		paths[i] = m.ContainerPath
+	}
+	sort.Strings(paths)
+	return paths
+}
+
+// ParseMountPaths extracts sorted container paths from a glovebox.persist_mounts label value.
+func ParseMountPaths(labelVal string) []string {
+	if strings.TrimSpace(labelVal) == "" {
+		return nil
+	}
+	seen := make(map[string]bool)
+	var paths []string
+	for _, raw := range strings.Split(labelVal, ",") {
+		entry := strings.TrimSpace(raw)
+		if entry == "" {
+			continue
+		}
+		_, cPath, ok := strings.Cut(entry, ":")
+		if !ok || cPath == "" || seen[cPath] {
+			continue
+		}
+		seen[cPath] = true
+		paths = append(paths, cPath)
+	}
+	sort.Strings(paths)
+	return paths
 }
 
 // FormatMountLabel formats mounts into a deterministic, comma-separated label value

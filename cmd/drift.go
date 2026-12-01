@@ -167,6 +167,7 @@ type containerDrift struct {
 	AddedState   []string // Desired persist paths missing from existing container
 	RemovedState []string // Stamped persist paths no longer declared by any mod
 	ChangedState []string // Persist paths whose isolation mode changed (shared <-> isolated)
+	StateErr     error    // Error resolving desired state mounts, if any
 }
 
 // HasEnvDrift reports whether any passthrough_env drift was detected.
@@ -217,7 +218,9 @@ func checkContainerDrift(projectDir string, state *runtime.ContainerState, curre
 	}
 
 	// Check persisted state mount drift independently of env-file resolution.
-	if desiredMounts, stateErr := resolveProjectStateMounts(projectDir, false); stateErr == nil {
+	if desiredMounts, stateErr := resolveProjectStateMounts(projectDir, false); stateErr != nil {
+		d.StateErr = stateErr
+	} else {
 		stampedState, hasStateLabel := state.Labels[runtime.PersistMountsLabel]
 		md := agentstate.DiffMounts(desiredMounts, stampedState, hasStateLabel)
 		d.AddedState = md.Added
