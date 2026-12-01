@@ -199,4 +199,91 @@ func TestResolveSharedAndIsolatedMounts(t *testing.T) {
 			t.Errorf("FormatMountLabel(isolated) = %q, want %q", got, "isolated:/home/dev/.claude")
 		}
 	})
+
+	t.Run("LeafPerm widens only leaf mount directory while keeping stateRoot and parents 0700", func(t *testing.T) {
+		customRoot := filepath.Join(t.TempDir(), "state-wide")
+		mounts, err := Resolve([]*mod.Mod{opencodeMod}, ResolveOptions{
+			StateRoot:  customRoot,
+			CreateDirs: true,
+			LeafPerm:   0777,
+		})
+		if err != nil {
+			t.Fatalf("Resolve(LeafPerm=0777) error: %v", err)
+		}
+		// Parent directories MUST remain 0700 (owner-only on the host)
+		for _, parent := range []string{
+			customRoot,
+			filepath.Join(customRoot, "opencode"),
+			filepath.Join(customRoot, "opencode", ".local"),
+			filepath.Join(customRoot, "opencode", ".local", "share"),
+		} {
+			info, err := os.Stat(parent)
+			if err != nil {
+				t.Fatalf("Stat(%q): %v", parent, err)
+			}
+			if perm := info.Mode().Perm(); perm != 0700 {
+				t.Errorf("parent dir %q perm = %04o, want 0700", parent, perm)
+			}
+		}
+		// Leaf mounted dirs get LeafPerm (0777)
+		for _, m := range mounts {
+			info, err := os.Stat(m.HostPath)
+			if err != nil {
+				t.Fatalf("Stat(%q): %v", m.HostPath, err)
+			}
+			if perm := info.Mode().Perm(); perm != 0777 {
+				t.Errorf("leaf dir %q perm = %04o, want 0777", m.HostPath, perm)
+			}
+		}
+	})
+}
+
+func TestDiffMountsAndDisplay(t *testing.T) {
+	claude := Mount{ModName: "claude-code", ContainerPath: "/home/dev/.claude", Isolated: false}
+	gemini := Mount{ModName: "gemini-cli", ContainerPath: "/home/dev/.gemini", Isolated: false}
+	claudeIso := Mount{ModName: "claude-code", ContainerPath: "/home/dev/.claude", Isolated: true}
+
+	t.Run("DisplayContainerPath and BannerEntries", func(t *testing.T) {
+		if got := DisplayContainerPath("/home/dev/.claude"); got != "~/.claude" {
+			t.Errorf("DisplayContainerPath = %q, want ~/.claude", got)
+		}
+		if got := DisplayContainerPath("/other/path"); got != "/other/path" {
+			t.Errorf("DisplayContainerPath = %q, want /other/path", got)
+		}
+		entries := BannerEntries([]Mount{claude, claudeIso})
+		if len(entries) != 2 || entries[0] != "~/.claude (shared)" || entries[1] != "~/.claude (isolated)" {
+			t.Errorf("BannerEntries = %v", entries)
+		}
+	})
+
+	t.Run("matching stamped label reports no drift", func(t *testing.T) {
+		label := FormatMountLabel([]Mount{claude, gemini})
+		d := DiffMounts([]Mount{claude, gemini}, label, true)
+		if d.HasDrift() {
+			t.Errorf("expected no drift, got %+v", d)
+		}
+	})
+
+	t.Run("legacy container without label flags desired mounts as added and empty desired as no drift", func(t *testing.T) {
+		if d := DiffMounts(nil, "", false); d.HasDrift() {
+			t.Errorf("expected no drift when desired is empty, got %+v", d)
+		}
+		d := DiffMounts([]Mount{claude}, "", false)
+		if !d.HasDrift() || d.FormatSummary() != "added: ~/.claude" {
+			t.Errorf("legacy diff = %q (%+v), want 'added: ~/.claude'", d.FormatSummary(), d)
+		}
+	})
+
+	t.Run("reports added, removed, and isolation mode changes", func(t *testing.T) {
+		stamped := FormatMountLabel([]Mount{claude, gemini})
+		opencode := Mount{ModName: "opencode", ContainerPath: "/home/dev/.config/opencode", Isolated: true}
+		d := DiffMounts([]Mount{claudeIso, opencode}, stamped, true)
+		if !d.HasDrift() {
+			t.Fatal("expected drift")
+		}
+		want := "added: ~/.config/opencode; removed: ~/.gemini; changed: ~/.claude (shared -> isolated)"
+		if got := d.FormatSummary(); got != want {
+			t.Errorf("FormatSummary() = %q, want %q", got, want)
+		}
+	})
 }

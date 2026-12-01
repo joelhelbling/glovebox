@@ -16,6 +16,7 @@ type BannerInfo struct {
 	OS              string // base OS name (ubuntu, fedora, alpine)
 	Runtime         string // active container runtime name (e.g., "Apple Containers", "Docker")
 	PassthroughEnv  []string
+	StateMounts     []string
 }
 
 // Banner renders the glovebox startup banner
@@ -94,6 +95,11 @@ func (b *Banner) Render(info BannerInfo) string {
 	// Passthrough env (if any)
 	if len(info.PassthroughEnv) > 0 {
 		line(labelValue("Env", strings.Join(info.PassthroughEnv, ", ")))
+	}
+
+	// Persisted state mounts (if any)
+	if len(info.StateMounts) > 0 {
+		line(labelValue("State", strings.Join(info.StateMounts, ", ")))
 	}
 
 	sb.WriteString("\n")

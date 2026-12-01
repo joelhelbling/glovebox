@@ -11,6 +11,7 @@ import (
 	"github.com/joelhelbling/glovebox/internal/generator"
 	"github.com/joelhelbling/glovebox/internal/profile"
 	"github.com/joelhelbling/glovebox/internal/runtime"
+	agentstate "github.com/joelhelbling/glovebox/internal/state"
 )
 
 // ErrAborted is returned when a user declines (or closes stdin on) an interactive confirmation prompt.
@@ -156,13 +157,16 @@ func collectProfileDriftWarnings(projectDir string, r runtime.Runtime) []string 
 	return warnings
 }
 
-// containerDrift captures how an existing container has drifted from the current image
-// and effective passthrough_env configuration.
+// containerDrift captures how an existing container has drifted from the current image,
+// effective environment variables, and mod-declared persisted state mounts.
 type containerDrift struct {
-	ImageStale bool
-	AddedEnv   []string // Host-set passthrough_env keys missing from container
-	RemovedEnv []string // Keys stamped in container label but no longer in profile or unset on host
-	ChangedEnv []string // Keys present in both whose host value differs from container value
+	ImageStale   bool
+	AddedEnv     []string // Host-set passthrough_env / env-file keys missing from container
+	RemovedEnv   []string // Keys stamped in container label but no longer desired
+	ChangedEnv   []string // Keys present in both whose desired value differs from container value
+	AddedState   []string // Desired persist paths missing from existing container
+	RemovedState []string // Stamped persist paths no longer declared by any mod
+	ChangedState []string // Persist paths whose isolation mode changed (shared <-> isolated)
 }
 
 // HasEnvDrift reports whether any passthrough_env drift was detected.
@@ -185,9 +189,23 @@ func (d containerDrift) FormatEnvSummary() string {
 	return strings.Join(parts, "; ")
 }
 
+// HasStateDrift reports whether any persisted state mount drift was detected.
+func (d containerDrift) HasStateDrift() bool {
+	return len(d.AddedState) > 0 || len(d.RemovedState) > 0 || len(d.ChangedState) > 0
+}
+
+// FormatStateSummary formats state mount drift using container paths and modes only.
+func (d containerDrift) FormatStateSummary() string {
+	return agentstate.MountDrift{
+		Added:   d.AddedState,
+		Removed: d.RemovedState,
+		Changed: d.ChangedState,
+	}.FormatSummary()
+}
+
 // checkContainerDrift compares an existing container's state against the current image
-// digest and current effective environment variables (from env files and passthrough_env).
-// Makes zero CLI calls.
+// digest, effective environment variables (from env files and passthrough_env), and
+// mod-declared persisted state mounts. Makes zero CLI calls.
 func checkContainerDrift(projectDir string, state *runtime.ContainerState, currentImageDigest string) containerDrift {
 	var d containerDrift
 	if state == nil || !state.Exists {
@@ -196,6 +214,15 @@ func checkContainerDrift(projectDir string, state *runtime.ContainerState, curre
 
 	if state.ImageDigest != "" && currentImageDigest != "" && state.ImageDigest != currentImageDigest {
 		d.ImageStale = true
+	}
+
+	// Check persisted state mount drift independently of env-file resolution.
+	if desiredMounts, stateErr := resolveProjectStateMounts(projectDir, false); stateErr == nil {
+		stampedState, hasStateLabel := state.Labels[runtime.PersistMountsLabel]
+		md := agentstate.DiffMounts(desiredMounts, stampedState, hasStateLabel)
+		d.AddedState = md.Added
+		d.RemovedState = md.Removed
+		d.ChangedState = md.Changed
 	}
 
 	passthroughEnv, err := profile.EffectivePassthroughEnv(projectDir)

@@ -152,6 +152,7 @@ func dockerRunArgs(ttyFlag string, cfg RunConfig) []string {
 		"-v", fmt.Sprintf("%s:%s", cfg.HostPath, cfg.WorkspacePath),
 		"-w", cfg.WorkspacePath,
 	)
+	args = appendRunMountArgs(args, cfg.Mounts)
 
 	if cfg.Hostname != "" {
 		args = append(args, "--hostname", cfg.Hostname)

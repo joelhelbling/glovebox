@@ -404,6 +404,28 @@ func TestAppleRuntime_buildRunArgs(t *testing.T) {
 			t.Errorf("expected a.key before z.key, got: %s", argsStr)
 		}
 	})
+
+	t.Run("additional volume mounts emitted in sorted order", func(t *testing.T) {
+		args := rt.buildRunArgs(RunConfig{
+			ContainerName: "test-mounts",
+			ImageName:     "test:latest",
+			HostPath:      "/path",
+			WorkspacePath: "/workspace",
+			Mounts: []VolumeMount{
+				{HostPath: "/Users/u/.glovebox/state/gemini-cli/.gemini", ContainerPath: "/home/dev/.gemini"},
+				{HostPath: "/Users/u/.glovebox/state/claude-code/.claude", ContainerPath: "/home/dev/.claude"},
+			},
+		})
+		argsStr := strings.Join(args, " ")
+		m1 := "-v /Users/u/.glovebox/state/claude-code/.claude:/home/dev/.claude"
+		m2 := "-v /Users/u/.glovebox/state/gemini-cli/.gemini:/home/dev/.gemini"
+		if !strings.Contains(argsStr, m1) || !strings.Contains(argsStr, m2) {
+			t.Errorf("expected both state mounts in args, got: %s", argsStr)
+		}
+		if strings.Index(argsStr, m1) > strings.Index(argsStr, m2) {
+			t.Errorf("expected mounts sorted by ContainerPath: %s", argsStr)
+		}
+	})
 }
 
 func TestAppleRuntime_buildAttachArgs(t *testing.T) {

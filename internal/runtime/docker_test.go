@@ -397,6 +397,28 @@ func TestDockerRuntime_buildRunArgs(t *testing.T) {
 			t.Errorf("expected sorted labels: a before b, got: %s", argsStr)
 		}
 	})
+
+	t.Run("additional volume mounts emitted in sorted order", func(t *testing.T) {
+		args := rt.buildRunArgs(RunConfig{
+			ContainerName: "test-mounts",
+			ImageName:     "test:latest",
+			HostPath:      "/path",
+			WorkspacePath: "/workspace",
+			Mounts: []VolumeMount{
+				{HostPath: "/home/u/.glovebox/state/opencode/.local/share/opencode", ContainerPath: "/home/dev/.local/share/opencode"},
+				{HostPath: "/home/u/.glovebox/state/claude-code/.claude", ContainerPath: "/home/dev/.claude"},
+			},
+		})
+		argsStr := strings.Join(args, " ")
+		m1 := "-v /home/u/.glovebox/state/claude-code/.claude:/home/dev/.claude"
+		m2 := "-v /home/u/.glovebox/state/opencode/.local/share/opencode:/home/dev/.local/share/opencode"
+		if !strings.Contains(argsStr, m1) || !strings.Contains(argsStr, m2) {
+			t.Errorf("expected both state mounts in args, got: %s", argsStr)
+		}
+		if strings.Index(argsStr, m1) > strings.Index(argsStr, m2) {
+			t.Errorf("expected mounts sorted by ContainerPath: %s", argsStr)
+		}
+	})
 }
 
 func TestDockerRuntime_buildAttachArgs(t *testing.T) {

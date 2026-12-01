@@ -12,6 +12,7 @@ import (
 	"github.com/joelhelbling/glovebox/internal/generator"
 	"github.com/joelhelbling/glovebox/internal/profile"
 	"github.com/joelhelbling/glovebox/internal/runtime"
+	agentstate "github.com/joelhelbling/glovebox/internal/state"
 	"github.com/joelhelbling/glovebox/internal/ui"
 	"github.com/spf13/cobra"
 )
@@ -299,9 +300,44 @@ func buildContainerSection(cwd string, rtErr error) ui.StatusSection {
 					},
 				)
 			}
+			if cDrift.HasStateDrift() {
+				section.Items = append(section.Items,
+					ui.StatusItem{
+						Label:  "State Drift",
+						Value:  cDrift.FormatStateSummary(),
+						Status: ui.StatusWarning,
+						Note:   "Run 'glovebox run --fresh' or 'glovebox reset' to recreate.",
+					},
+				)
+			}
 		} else {
 			section.Items = append(section.Items,
 				ui.StatusItem{Label: "Status", Value: "Will be created on first run", Status: ui.StatusInfo},
+			)
+		}
+	}
+
+	// Persisted agent state mounts
+	if stateMounts, stateErr := resolveProjectStateMounts(absPath, false); stateErr != nil {
+		section.Items = append(section.Items,
+			ui.StatusItem{Label: "State", Value: firstLine(stateErr.Error()), Status: ui.StatusWarning},
+		)
+	} else if len(stateMounts) > 0 {
+		mode := "shared"
+		if stateMounts[0].Isolated {
+			mode = "isolated"
+		}
+		section.Items = append(section.Items,
+			ui.StatusItem{Label: "State", Value: fmt.Sprintf("%d persisted (%s)", len(stateMounts), mode)},
+		)
+		for _, m := range stateMounts {
+			section.Items = append(section.Items,
+				ui.StatusItem{
+					Value:  fmt.Sprintf("%s → %s (%s)", collapsePath(m.HostPath), agentstate.DisplayContainerPath(m.ContainerPath), mode),
+					IsList: true,
+					Indent: 1,
+					Status: ui.StatusOK,
+				},
 			)
 		}
 	}
