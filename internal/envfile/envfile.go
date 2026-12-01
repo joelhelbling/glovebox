@@ -367,6 +367,12 @@ func Resolve(opts ResolveOptions) (*Resolution, error) {
 		if IsReservedName(name) {
 			continue
 		}
+		if !ValidName(name) {
+			if opts.CheckWarnings {
+				res.Warnings = append(res.Warnings, "Skipping invalid passthrough_env entry in profile (variable names must match [A-Za-z_][A-Za-z0-9_]*)")
+			}
+			continue
+		}
 		if val, ok := lookupEnv(name); ok && val != "" {
 			res.Values[name] = val
 			res.Sources[name] = SourceHost

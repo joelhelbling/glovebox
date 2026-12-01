@@ -282,15 +282,15 @@ func parseAppleContainerInspect(output []byte) (*ContainerState, error) {
 // A plain interactive run always asks for a pseudo-TTY, exactly as it did before one-shot
 // commands existed. Only runs carrying a command are terminal-aware: `container run` refuses -t
 // when its own stdin is not a terminal, and a pseudo-TTY rewrites line endings in piped output.
-func (a *AppleRuntime) buildRunArgs(cfg RunConfig, envFilePath string) []string {
+func (a *AppleRuntime) buildRunArgs(cfg RunConfig) []string {
 	flags := "-it"
 	if len(cfg.Command) > 0 {
 		flags = ttyFlag(TTYRequested(a.io))
 	}
-	return appleRunArgs(flags, cfg, envFilePath)
+	return appleRunArgs(flags, cfg)
 }
 
-func appleRunArgs(ttyFlag string, cfg RunConfig, envFilePath string) []string {
+func appleRunArgs(ttyFlag string, cfg RunConfig) []string {
 	args := []string{"run", ttyFlag}
 	if cfg.Remove {
 		args = append(args, "--rm")
@@ -313,16 +313,15 @@ func appleRunArgs(ttyFlag string, cfg RunConfig, envFilePath string) []string {
 		}
 	}
 
-	if envFilePath != "" {
-		// Pass all resolved environment variables via --env-file using a short-lived
-		// 0600 temp file inside a 0700 directory (removed on return, error, or signal).
-		// This keeps secret values out of CLI argv and out of the host `container` CLI's
-		// own process environment (so variables like DYLD_* cannot affect the host client).
-		// Apple `container run` accepts `--env-file <env-file>` (documented in
-		// apple/container docs/command-reference.md); a regular temp file is used rather
-		// than /dev/fd/3 because Swift Foundation reads env files as regular file paths.
-		args = append(args, "--env-file", envFilePath)
-	}
+	// Pass PublicEnv via `-e KEY=VALUE`, host-inherited PassthroughEnv via name-only
+	// `-e NAME` (Apple's Parser.env(envList:) inherits name-only entries from the host
+	// client environment), and env-file/-e values via `--env-file /dev/fd/3` (pipe on
+	// cmd.ExtraFiles[0]). Apple's `Parser.envFile(path:)` in
+	// Sources/Services/ContainerAPIService/Client/Parser.swift uses
+	// FileHandle(forReadingFrom:) specifically to support named pipes and process
+	// substitution (verified from apple/container 0.9.0 through 1.7.1), keeping secret
+	// values off disk, out of argv, and out of the host `container` CLI's environment.
+	args = appendRunEnvArgs(args, cfg)
 
 	args = append(args, cfg.ImageName)
 	args = append(args, cfg.Command...)
@@ -377,31 +376,18 @@ func (a *AppleRuntime) ExecCommand(name, workspacePath string, argv []string) er
 }
 
 func (a *AppleRuntime) RunInteractive(cfg RunConfig) error {
-	envPayload, err := formatEnvFile(cfg.Env)
+	envPayload, err := formatEnvFile(cfg.Env, envFileOptions{rejectUnicodeNewlines: true})
 	if err != nil {
 		return err
 	}
 
-	var envFilePath string
-	var cleanup func()
-	if len(envPayload) > 0 {
-		envFilePath, cleanup, err = createTempEnvFile(envPayload)
-		if err != nil {
-			return err
-		}
-	}
-
-	args := a.buildRunArgs(cfg, envFilePath)
+	args := a.buildRunArgs(cfg)
 	cmd := exec.Command("container", args...)
 	cmd.Stdin = a.io.Stdin
 	cmd.Stdout = a.io.Stdout
 	cmd.Stderr = a.io.Stderr
 
-	if cleanup != nil {
-		err = runWithTempEnvFile(cmd, cleanup)
-	} else {
-		err = cmd.Run()
-	}
+	err = runWithEnvPipe(cmd, envPayload)
 	if len(cfg.Command) > 0 {
 		// A one-shot command: `container run` exits with the command's status, and its own
 		// diagnostics have already been streamed to the user.

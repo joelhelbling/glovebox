@@ -7,9 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
-	"time"
 )
 
 func TestAppleRuntime_IDAndName(t *testing.T) {
@@ -316,7 +314,7 @@ func TestAppleRuntime_buildRunArgs(t *testing.T) {
 			HostPath:      "/home/user/project",
 			WorkspacePath: "/project",
 			Hostname:      "glovebox", // should be ignored
-		}, "")
+		})
 
 		argsStr := strings.Join(args, " ")
 		// An interactive run always gets a pseudo-TTY, whether Glovebox is at a terminal or not.
@@ -349,31 +347,39 @@ func TestAppleRuntime_buildRunArgs(t *testing.T) {
 			HostPath:      "/path",
 			WorkspacePath: "/workspace",
 			Command:       []string{"make", "test"},
-		}, "")
+		})
 		// Stdio{} is not a terminal, so `container run` must not be given a -t it would refuse.
 		if args[1] != "-i" {
 			t.Errorf("expected -i for a command run without a terminal, got %v", args)
 		}
 	})
 
-	t.Run("env vars pass via --env-file (never values on argv)", func(t *testing.T) {
+	t.Run("env vars pass via --env-file pipe, passthrough via name-only -e, public via -e KEY=VALUE", func(t *testing.T) {
 		args := rt.buildRunArgs(RunConfig{
-			ContainerName: "test",
-			ImageName:     "test:latest",
-			HostPath:      "/path",
-			WorkspacePath: "/workspace",
-			Env:           map[string]string{"ZZZ": "secret-last-999", "AAA": "secret-first-111"},
-		}, "/tmp/glovebox-env-test/env")
+			ContainerName:  "test",
+			ImageName:      "test:latest",
+			HostPath:       "/path",
+			WorkspacePath:  "/workspace",
+			Env:            map[string]string{"ZZZ": "secret-last-999", "AAA": "secret-first-111"},
+			PassthroughEnv: []string{"HOST_PEM", "AAA"}, // AAA overridden by Env
+			PublicEnv:      map[string]string{"MISE_TRUSTED_CONFIG_PATHS": "/workspace:/workspace/**"},
+		})
 
 		argsStr := strings.Join(args, " ")
-		if !strings.Contains(argsStr, "--env-file /tmp/glovebox-env-test/env") {
-			t.Errorf("expected --env-file in args, got: %s", argsStr)
+		if !strings.Contains(argsStr, "--env-file "+envPipeFDPath) {
+			t.Errorf("expected --env-file %s in args, got: %s", envPipeFDPath, argsStr)
+		}
+		if !strings.Contains(argsStr, "-e HOST_PEM") {
+			t.Errorf("expected name-only -e HOST_PEM in args, got: %s", argsStr)
+		}
+		if strings.Contains(argsStr, "-e AAA") {
+			t.Errorf("overridden passthrough var AAA must not be passed as -e AAA: %s", argsStr)
+		}
+		if !strings.Contains(argsStr, "-e MISE_TRUSTED_CONFIG_PATHS=/workspace:/workspace/**") {
+			t.Errorf("expected public env flag in args, got: %s", argsStr)
 		}
 		if strings.Contains(argsStr, "secret-first-111") || strings.Contains(argsStr, "secret-last-999") {
 			t.Errorf("argv leaked secret value: %s", argsStr)
-		}
-		if strings.Contains(argsStr, " -e ") {
-			t.Errorf("unexpected -e flag in args when using --env-file: %s", argsStr)
 		}
 	})
 
@@ -385,7 +391,7 @@ func TestAppleRuntime_buildRunArgs(t *testing.T) {
 			WorkspacePath: "/workspace",
 			Remove:        true,
 			Labels:        map[string]string{"z.key": "2", "a.key": "1"},
-		}, "")
+		})
 
 		argsStr := strings.Join(args, " ")
 		if !strings.Contains(argsStr, "--rm") {
@@ -685,10 +691,10 @@ func TestAppleRuntime_parseImageListJSON(t *testing.T) {
 
 func TestAppleRuntime_runArgs(t *testing.T) {
 	t.Run("pseudo-TTY only when attached to a terminal", func(t *testing.T) {
-		if got := appleRunArgs(ttyFlag(true), RunConfig{ContainerName: "c", ImageName: "img:1"}, ""); got[1] != "-it" {
+		if got := appleRunArgs(ttyFlag(true), RunConfig{ContainerName: "c", ImageName: "img:1"}); got[1] != "-it" {
 			t.Errorf("at a terminal expected -it, got %q", got[1])
 		}
-		if got := appleRunArgs(ttyFlag(false), RunConfig{ContainerName: "c", ImageName: "img:1"}, ""); got[1] != "-i" {
+		if got := appleRunArgs(ttyFlag(false), RunConfig{ContainerName: "c", ImageName: "img:1"}); got[1] != "-i" {
 			t.Errorf("without a terminal expected -i, got %q", got[1])
 		}
 	})
@@ -698,7 +704,7 @@ func TestAppleRuntime_runArgs(t *testing.T) {
 			ContainerName: "c",
 			ImageName:     "img:1",
 			Command:       []string{"claude", "-c", "Do the thing", "--verbose"},
-		}, "")
+		})
 		want := []string{"claude", "-c", "Do the thing", "--verbose"}
 		got := args[len(args)-len(want):]
 		if strings.Join(got, "\x00") != strings.Join(want, "\x00") {
@@ -936,16 +942,17 @@ func TestAppleRuntime_RunInteractive_commandStatus(t *testing.T) {
 		}
 	})
 
-	t.Run("env values pass via 0600 temp --env-file without polluting host client env and are cleaned up", func(t *testing.T) {
+	t.Run("env values pass via --env-file pipe without polluting host client env, and multi-line passthrough inherits from host", func(t *testing.T) {
+		pem := "-----BEGIN PRIVATE KEY-----\nline1\nline2\n-----END PRIVATE KEY-----"
 		t.Setenv("DYLD_INSERT_LIBRARIES", "")
 		t.Setenv("LD_PRELOAD", "")
 		t.Setenv("API_SECRET", "")
+		t.Setenv("PT_PEM", pem)
 
 		tmp := t.TempDir()
 		capturedPayload := filepath.Join(tmp, "env-payload")
 		capturedHostEnv := filepath.Join(tmp, "client-env")
-		capturedPath := filepath.Join(tmp, "env-path")
-		capturedPerms := filepath.Join(tmp, "env-perms")
+		capturedPT := filepath.Join(tmp, "pt-val")
 
 		logPath := withFakeCLIScript(t, "container", fmt.Sprintf(`
 env_file=""
@@ -957,14 +964,12 @@ for arg in "$@"; do
   fi
   prev="$arg"
 done
-printf '%%s' "$env_file" > %q
 if [ -n "$env_file" ]; then
   cat "$env_file" > %q
-  # Record file and parent directory permissions (portable across GNU/BSD stat)
-  { ls -ld "$env_file"; ls -ld "$(dirname "$env_file")"; } > %q
 fi
 printf 'DYLD_INSERT_LIBRARIES=%%s\nLD_PRELOAD=%%s\nAPI_SECRET=%%s\n' "${DYLD_INSERT_LIBRARIES-}" "${LD_PRELOAD-}" "${API_SECRET-}" > %q
-exit 0`, capturedPath, capturedPayload, capturedPerms, capturedHostEnv))
+printf '%%s' "${PT_PEM-}" > %q
+exit 0`, capturedPayload, capturedHostEnv, capturedPT))
 
 		err := NewApple(Stdio{}).RunInteractive(RunConfig{
 			ContainerName: "c",
@@ -978,6 +983,7 @@ exit 0`, capturedPath, capturedPayload, capturedPerms, capturedHostEnv))
 				"K_EMPTY":               "",
 				"K_SPECIAL":             `hello "world" # hash $HOME a=b==c`,
 			},
+			PassthroughEnv: []string{"PT_PEM", "API_SECRET"}, // API_SECRET overridden by Env
 		})
 		if err != nil {
 			t.Fatalf("RunInteractive error: %v", err)
@@ -987,10 +993,16 @@ exit 0`, capturedPath, capturedPayload, capturedPerms, capturedHostEnv))
 		if len(calls) != 1 {
 			t.Fatalf("expected 1 container call, got %q", calls)
 		}
-		if !strings.Contains(calls[0], "--env-file ") {
-			t.Errorf("expected --env-file in argv, got: %s", calls[0])
+		if !strings.Contains(calls[0], "--env-file "+envPipeFDPath) {
+			t.Errorf("expected --env-file %s in argv, got: %s", envPipeFDPath, calls[0])
 		}
-		for _, secret := range []string{"apple-secret-value-999", "/nonexistent/evil.dylib", "/nonexistent/evil.so"} {
+		if !strings.Contains(calls[0], "-e PT_PEM") {
+			t.Errorf("expected name-only -e PT_PEM in argv, got: %s", calls[0])
+		}
+		if strings.Contains(calls[0], "-e API_SECRET") {
+			t.Errorf("overridden API_SECRET must not be passed as -e API_SECRET: %s", calls[0])
+		}
+		for _, secret := range []string{"apple-secret-value-999", "/nonexistent/evil.dylib", "/nonexistent/evil.so", "BEGIN PRIVATE KEY"} {
 			if strings.Contains(calls[0], secret) {
 				t.Errorf("Apple CLI argv leaked secret value %q: %s", secret, calls[0])
 			}
@@ -1005,7 +1017,13 @@ exit 0`, capturedPath, capturedPayload, capturedPerms, capturedHostEnv))
 			t.Errorf("container client env polluted: %q", string(gotClientEnv))
 		}
 
-		// Payload arrived byte-exact.
+		// Host passthrough multi-line PEM arrived intact in client env.
+		gotPT, err := os.ReadFile(capturedPT)
+		if err != nil || string(gotPT) != pem {
+			t.Errorf("host PT_PEM = (%q, %v), want %q", string(gotPT), err, pem)
+		}
+
+		// Payload arrived byte-exact via /dev/fd/3 pipe.
 		gotPayload, err := os.ReadFile(capturedPayload)
 		if err != nil {
 			t.Fatalf("reading captured payload: %v", err)
@@ -1020,131 +1038,39 @@ exit 0`, capturedPath, capturedPayload, capturedPerms, capturedHostEnv))
 		if string(gotPayload) != wantPayload {
 			t.Errorf("--env-file payload mismatch:\ngot:\n%q\nwant:\n%q", string(gotPayload), wantPayload)
 		}
-
-		// Permissions during execution: 0600 file (-rw-------) inside 0700 dir (drwx------).
-		permsOut, err := os.ReadFile(capturedPerms)
-		if err != nil {
-			t.Fatalf("reading perms: %v", err)
-		}
-		lines := strings.Split(strings.TrimSpace(string(permsOut)), "\n")
-		if len(lines) != 2 {
-			t.Fatalf("expected 2 ls -ld lines, got: %q", string(permsOut))
-		}
-		if !strings.HasPrefix(lines[0], "-rw-------") {
-			t.Errorf("temp env file must be 0600, got: %s", lines[0])
-		}
-		if !strings.HasPrefix(lines[1], "drwx------") {
-			t.Errorf("temp env dir must be 0700, got: %s", lines[1])
-		}
-
-		// Temp file and parent temp directory MUST be removed after return.
-		envFilePath := strings.TrimSpace(string(mustReadFile(t, capturedPath)))
-		if envFilePath == "" {
-			t.Fatal("expected non-empty --env-file path")
-		}
-		if _, err := os.Stat(envFilePath); !os.IsNotExist(err) {
-			t.Errorf("temp env file was not removed: %s (err=%v)", envFilePath, err)
-		}
-		if _, err := os.Stat(filepath.Dir(envFilePath)); !os.IsNotExist(err) {
-			t.Errorf("temp env directory was not removed: %s (err=%v)", filepath.Dir(envFilePath), err)
-		}
 	})
 
-	t.Run("temp --env-file is cleaned up on CLI error", func(t *testing.T) {
-		tmp := t.TempDir()
-		capturedPath := filepath.Join(tmp, "env-path")
-		withFakeCLIScript(t, "container", fmt.Sprintf(`
-prev=""
-for arg in "$@"; do
-  if [ "$prev" = "--env-file" ]; then
-    printf '%%s' "$arg" > %q
-    break
-  fi
-  prev="$arg"
-done
-exit 125`, capturedPath))
-
-		err := NewApple(Stdio{}).RunInteractive(RunConfig{
-			ContainerName: "c",
-			ImageName:     "img:1",
-			Env:           map[string]string{"KEY": "secret"},
-		})
-		if err == nil {
-			t.Fatal("expected error for exit 125")
-		}
-		envFilePath := strings.TrimSpace(string(mustReadFile(t, capturedPath)))
-		if envFilePath == "" {
-			t.Fatal("expected captured --env-file path")
-		}
-		if _, statErr := os.Stat(filepath.Dir(envFilePath)); !os.IsNotExist(statErr) {
-			t.Errorf("temp env dir was not removed on error: %s", filepath.Dir(envFilePath))
-		}
-	})
-
-	t.Run("temp --env-file is cleaned up on SIGTERM", func(t *testing.T) {
-		tmp := t.TempDir()
-		capturedPath := filepath.Join(tmp, "env-path")
-		readyFlag := filepath.Join(tmp, "ready")
-		withFakeCLIScript(t, "container", fmt.Sprintf(`
-prev=""
-for arg in "$@"; do
-  if [ "$prev" = "--env-file" ]; then
-    printf '%%s' "$arg" > %q
-    break
-  fi
-  prev="$arg"
-done
-touch %q
-sleep 5
-exit 0`, capturedPath, readyFlag))
-
-		catchSignalForTest(t, syscall.SIGTERM)
-
-		done := make(chan error, 1)
-		go func() {
-			done <- NewApple(Stdio{}).RunInteractive(RunConfig{
-				ContainerName: "c",
-				ImageName:     "img:1",
-				Env:           map[string]string{"KEY": "secret"},
+	t.Run("rejects Apple Unicode newlines before invoking container without echoing secret", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			ch   string
+		}{
+			{"VT", "\v"},
+			{"FF", "\f"},
+			{"NEL", "\u0085"},
+			{"LS", "\u2028"},
+			{"PS", "\u2029"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				logPath := withFakeCLIScript(t, "container", "exit 0")
+				err := NewApple(Stdio{}).RunInteractive(RunConfig{
+					ContainerName: "c",
+					ImageName:     "img:1",
+					Env:           map[string]string{"JSON_BLOB": "SEKRIT-1" + tc.ch + "SEKRIT-2"},
+				})
+				if err == nil {
+					t.Fatal("expected error for Unicode newline in Apple --env-file")
+				}
+				if !strings.Contains(err.Error(), "JSON_BLOB") {
+					t.Errorf("expected variable name in error, got: %v", err)
+				}
+				if strings.Contains(err.Error(), "SEKRIT") {
+					t.Errorf("error leaked secret value: %v", err)
+				}
+				if _, statErr := os.Stat(logPath); !os.IsNotExist(statErr) {
+					t.Errorf("container CLI should not have been invoked")
+				}
 			})
-		}()
-
-		deadline := time.Now().Add(5 * time.Second)
-		for time.Now().Before(deadline) {
-			if _, err := os.Stat(readyFlag); err == nil {
-				break
-			}
-			time.Sleep(20 * time.Millisecond)
-		}
-		if _, err := os.Stat(readyFlag); err != nil {
-			t.Fatal("fake container did not reach ready state")
-		}
-
-		if err := syscall.Kill(os.Getpid(), syscall.SIGTERM); err != nil {
-			t.Fatalf("sending SIGTERM: %v", err)
-		}
-
-		select {
-		case <-done:
-		case <-time.After(5 * time.Second):
-			t.Fatal("RunInteractive did not return after SIGTERM")
-		}
-
-		envFilePath := strings.TrimSpace(string(mustReadFile(t, capturedPath)))
-		if envFilePath == "" {
-			t.Fatal("expected captured --env-file path")
-		}
-		if _, statErr := os.Stat(filepath.Dir(envFilePath)); !os.IsNotExist(statErr) {
-			t.Errorf("temp env dir was not removed on SIGTERM: %s", filepath.Dir(envFilePath))
 		}
 	})
-}
-
-func mustReadFile(t *testing.T, path string) []byte {
-	t.Helper()
-	b, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatalf("reading %s: %v", path, err)
-	}
-	return b
 }

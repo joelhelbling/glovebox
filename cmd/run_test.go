@@ -2177,18 +2177,32 @@ func TestRunEnvFilesAndCLIOverrides(t *testing.T) {
 		}
 
 		cfg := stub.runCalls[0]
+		// File and -e winners go into cfg.Env (passed via --env-file pipe);
+		// host passthrough winners go into cfg.PassthroughEnv (passed via name-only -e NAME);
+		// MISE_TRUSTED_CONFIG_PATHS goes into cfg.PublicEnv (passed via plain -e KEY=VALUE).
 		wantEnv := map[string]string{
-			"CLI_TARGET":   "cli,with=special-999",
-			"GLOBAL_ONLY":  "global-secret-333",
-			"MY_API_TOKEN": "host-only-secret-111",
-			"ONE_OFF":      "oneoff-secret-000",
-			"PROJ_ONLY":    "projA-secret-666",
-			"SHARED_KEY":   "projA-shared-777",
+			"CLI_TARGET":  "cli,with=special-999",
+			"GLOBAL_ONLY": "global-secret-333",
+			"ONE_OFF":     "oneoff-secret-000",
+			"PROJ_ONLY":   "projA-secret-666",
+			"SHARED_KEY":  "projA-shared-777",
+		}
+		if len(cfg.Env) != len(wantEnv) {
+			t.Errorf("len(cfg.Env) = %d (%v), want %d (%v)", len(cfg.Env), cfg.Env, len(wantEnv), wantEnv)
 		}
 		for k, want := range wantEnv {
 			if got := cfg.Env[k]; got != want {
 				t.Errorf("cfg.Env[%q] = %q, want %q", k, got, want)
 			}
+		}
+		if len(cfg.PassthroughEnv) != 1 || cfg.PassthroughEnv[0] != "MY_API_TOKEN" {
+			t.Errorf("cfg.PassthroughEnv = %v, want [MY_API_TOKEN] (SHARED_KEY was overridden by project file and must not be in PassthroughEnv)", cfg.PassthroughEnv)
+		}
+		if cfg.PublicEnv["MISE_TRUSTED_CONFIG_PATHS"] == "" {
+			t.Errorf("expected MISE_TRUSTED_CONFIG_PATHS in cfg.PublicEnv, got %v", cfg.PublicEnv)
+		}
+		if _, inEnv := cfg.Env["MISE_TRUSTED_CONFIG_PATHS"]; inEnv {
+			t.Error("MISE_TRUSTED_CONFIG_PATHS must be in PublicEnv, not Env")
 		}
 
 		// Label records all injected names from all sources (by name only, never values),
@@ -2236,6 +2250,43 @@ func TestRunEnvFilesAndCLIOverrides(t *testing.T) {
 		}
 		if cfgB.Env["GLOBAL_ONLY"] != "global-secret-333" || cfgB.Env["SHARED_KEY"] != "global-shared-444" {
 			t.Errorf("dirB env = %v, expected global values", cfgB.Env)
+		}
+		if len(cfgB.PassthroughEnv) != 1 || cfgB.PassthroughEnv[0] != "MY_API_TOKEN" {
+			t.Errorf("dirB PassthroughEnv = %v, want [MY_API_TOKEN]", cfgB.PassthroughEnv)
+		}
+	})
+
+	t.Run("multi-line host passthrough_env routes via PassthroughEnv without touching --env-file", func(t *testing.T) {
+		resetRunGlobals(t)
+		dir := setupProjectDirForRunTest(t)
+
+		gp, err := profile.LoadGlobal()
+		if err != nil {
+			t.Fatalf("LoadGlobal: %v", err)
+		}
+		gp.PassthroughEnv = []string{"PEM_KEY"}
+		if err := gp.Save(); err != nil {
+			t.Fatalf("Save: %v", err)
+		}
+		t.Setenv("PEM_KEY", "-----BEGIN KEY-----\nline1\nline2\n-----END KEY-----")
+
+		stub := newCommandStubForRunTest(dir, &runtime.ContainerState{Exists: false})
+		rt = stub
+		if err := executeRunArgs(t, dir); err != nil {
+			t.Fatalf("executeRunArgs() error: %v", err)
+		}
+		if len(stub.runCalls) != 1 {
+			t.Fatalf("expected 1 RunInteractive call, got %d", len(stub.runCalls))
+		}
+		cfg := stub.runCalls[0]
+		if len(cfg.Env) != 0 {
+			t.Errorf("expected empty cfg.Env when only host passthrough is used, got %v", cfg.Env)
+		}
+		if len(cfg.PassthroughEnv) != 1 || cfg.PassthroughEnv[0] != "PEM_KEY" {
+			t.Errorf("cfg.PassthroughEnv = %v, want [PEM_KEY]", cfg.PassthroughEnv)
+		}
+		if cfg.Labels[runtime.PassthroughEnvLabel] != "PEM_KEY" {
+			t.Errorf("label = %q, want PEM_KEY", cfg.Labels[runtime.PassthroughEnvLabel])
 		}
 	})
 

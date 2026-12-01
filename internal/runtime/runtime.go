@@ -9,12 +9,12 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
-	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"syscall"
+	"unicode/utf8"
 
 	"github.com/mattn/go-isatty"
 )
@@ -251,15 +251,17 @@ type ContainerState struct {
 
 // RunConfig holds the parameters for creating and running a new container.
 type RunConfig struct {
-	ContainerName string
-	ImageName     string
-	HostPath      string
-	WorkspacePath string
-	Env           map[string]string // Pre-resolved key=value pairs
-	Labels        map[string]string // Key=value container labels (--label)
-	Hostname      string            // Docker: --hostname flag. Apple Containers: ignored (--name sets hostname).
-	Remove        bool              // Pass --rm so the runtime removes the container on exit
-	Command       []string          // Argv run as the container's init process instead of the image default
+	ContainerName  string
+	ImageName      string
+	HostPath       string
+	WorkspacePath  string
+	Env            map[string]string // Pre-resolved key=value pairs (env files / -e); passed via --env-file pipe
+	PassthroughEnv []string          // Host variable names inherited verbatim via name-only `-e NAME`
+	PublicEnv      map[string]string // Non-secret Glovebox-internal vars (e.g. MISE_TRUSTED_CONFIG_PATHS); passed via `-e KEY=VALUE`
+	Labels         map[string]string // Key=value container labels (--label)
+	Hostname       string            // Docker: --hostname flag. Apple Containers: ignored (--name sets hostname).
+	Remove         bool              // Pass --rm so the runtime removes the container on exit
+	Command        []string          // Argv run as the container's init process instead of the image default
 }
 
 // ContainerInfo represents a container returned by list operations.
@@ -322,11 +324,34 @@ func parseEnvList(entries []string) map[string]string {
 // (file descriptor 3 on Linux and macOS).
 const envPipeFDPath = "/dev/fd/3"
 
+// maxEnvFileLineBytes is the exclusive upper bound on a single KEY=VALUE line (excluding the
+// trailing newline) passed via --env-file. Docker reads --env-file with bufio.Scanner using
+// the default 64 KiB token buffer (65536 bytes including the newline), so lines of 65536 bytes
+// or more fail with "bufio.Scanner: token too long".
+const maxEnvFileLineBytes = 65536
+
+type envFileOptions struct {
+	// rejectUnicodeNewlines rejects Unicode newline characters beyond \r and \n
+	// (VT U+000B, FF U+000C, NEL U+0085, LS U+2028, PS U+2029) that Swift Foundation's
+	// CharacterSet.newlines splits on in Apple Containers' Parser.envFile.
+	rejectUnicodeNewlines bool
+}
+
+func containsUnicodeNewline(s string) bool {
+	for _, r := range s {
+		switch r {
+		case '\v', '\f', '\u0085', '\u2028', '\u2029':
+			return true
+		}
+	}
+	return false
+}
+
 // formatEnvFile serializes env into the line-oriented KEY=VALUE format accepted by
 // `docker --env-file` and Apple `container --env-file`. Keys are sorted for determinism.
-// Newlines and NUL bytes cannot be represented in --env-file and are rejected without
-// echoing variable values.
-func formatEnvFile(env map[string]string) ([]byte, error) {
+// Invalid UTF-8, newlines, NUL bytes, and lines >= 64 KiB are rejected with name-only errors
+// (never echoing variable values).
+func formatEnvFile(env map[string]string, opts envFileOptions) ([]byte, error) {
 	if len(env) == 0 {
 		return nil, nil
 	}
@@ -338,15 +363,24 @@ func formatEnvFile(env map[string]string) ([]byte, error) {
 
 	var buf bytes.Buffer
 	for _, k := range keys {
-		if k == "" || strings.ContainsAny(k, "=\r\n\x00") {
+		if k == "" || !utf8.ValidString(k) || strings.ContainsAny(k, "=\r\n\x00 \t") || (opts.rejectUnicodeNewlines && containsUnicodeNewline(k)) {
 			return nil, fmt.Errorf("invalid environment variable name")
 		}
 		v := env[k]
+		if !utf8.ValidString(v) {
+			return nil, fmt.Errorf("environment variable %s contains invalid UTF-8 bytes, which cannot be passed via --env-file", k)
+		}
 		if strings.ContainsAny(v, "\r\n") {
 			return nil, fmt.Errorf("environment variable %s contains a newline, which cannot be passed via --env-file", k)
 		}
 		if strings.ContainsRune(v, 0) {
 			return nil, fmt.Errorf("environment variable %s contains a NUL byte, which cannot be passed via --env-file", k)
+		}
+		if opts.rejectUnicodeNewlines && containsUnicodeNewline(v) {
+			return nil, fmt.Errorf("environment variable %s contains a Unicode newline character, which cannot be passed via Apple Containers --env-file", k)
+		}
+		if len(k)+1+len(v) >= maxEnvFileLineBytes {
+			return nil, fmt.Errorf("environment variable %s exceeds the 64 KiB --env-file line limit", k)
 		}
 		buf.WriteString(k)
 		buf.WriteByte('=')
@@ -354,6 +388,50 @@ func formatEnvFile(env map[string]string) ([]byte, error) {
 		buf.WriteByte('\n')
 	}
 	return buf.Bytes(), nil
+}
+
+// appendRunEnvArgs appends container environment flags in deterministic order:
+//   - PublicEnv (non-secret Glovebox-internal vars) as `-e KEY=VALUE`
+//   - PassthroughEnv (host-inherited vars not overridden by Env or PublicEnv) as name-only `-e NAME`
+//   - Env (env-file / -e values) via `--env-file /dev/fd/3` when non-empty
+func appendRunEnvArgs(args []string, cfg RunConfig) []string {
+	if len(cfg.PublicEnv) > 0 {
+		pubKeys := make([]string, 0, len(cfg.PublicEnv))
+		for k := range cfg.PublicEnv {
+			pubKeys = append(pubKeys, k)
+		}
+		sort.Strings(pubKeys)
+		for _, k := range pubKeys {
+			args = append(args, "-e", fmt.Sprintf("%s=%s", k, cfg.PublicEnv[k]))
+		}
+	}
+
+	if len(cfg.PassthroughEnv) > 0 {
+		seen := make(map[string]bool, len(cfg.PassthroughEnv))
+		names := make([]string, 0, len(cfg.PassthroughEnv))
+		for _, name := range cfg.PassthroughEnv {
+			if name == "" || seen[name] {
+				continue
+			}
+			if _, overridden := cfg.Env[name]; overridden {
+				continue
+			}
+			if _, isPublic := cfg.PublicEnv[name]; isPublic {
+				continue
+			}
+			seen[name] = true
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			args = append(args, "-e", name)
+		}
+	}
+
+	if len(cfg.Env) > 0 {
+		args = append(args, "--env-file", envPipeFDPath)
+	}
+	return args
 }
 
 // runWithEnvPipe executes cmd with the unmodified host environment, feeding envPayload over a
@@ -379,92 +457,20 @@ func runWithEnvPipe(cmd *exec.Cmd, envPayload []byte) error {
 	// the child exits before reading the pipe.
 	_ = r.Close()
 
+	closeW := sync.OnceFunc(func() { _ = w.Close() })
 	writeDone := make(chan struct{})
 	go func() {
 		defer close(writeDone)
 		_, _ = w.Write(envPayload)
-		_ = w.Close()
+		closeW()
 	}()
 
 	waitErr := cmd.Wait()
+	// Close w once the child has exited so if a wrapper left a grandchild holding fd 3 open
+	// without reading it, any blocked Write unblocks immediately instead of stalling.
+	closeW()
 	<-writeDone
 	return waitErr
-}
-
-// createTempEnvFile writes envPayload to a 0600 file inside a newly created 0700 temp
-// directory, returning the file path and an idempotent cleanup function that removes both
-// the file and directory.
-func createTempEnvFile(envPayload []byte) (string, func(), error) {
-	dir, err := os.MkdirTemp("", "glovebox-env-*")
-	if err != nil {
-		return "", nil, fmt.Errorf("creating temp env directory: %w", err)
-	}
-	if err := os.Chmod(dir, 0700); err != nil {
-		_ = os.RemoveAll(dir)
-		return "", nil, fmt.Errorf("securing temp env directory: %w", err)
-	}
-
-	path := filepath.Join(dir, "env")
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-	if err != nil {
-		_ = os.RemoveAll(dir)
-		return "", nil, fmt.Errorf("creating temp env file: %w", err)
-	}
-	if err := f.Chmod(0600); err != nil {
-		_ = f.Close()
-		_ = os.RemoveAll(dir)
-		return "", nil, fmt.Errorf("securing temp env file: %w", err)
-	}
-	if _, err := f.Write(envPayload); err != nil {
-		_ = f.Close()
-		_ = os.RemoveAll(dir)
-		return "", nil, fmt.Errorf("writing temp env file: %w", err)
-	}
-	if err := f.Close(); err != nil {
-		_ = os.RemoveAll(dir)
-		return "", nil, fmt.Errorf("closing temp env file: %w", err)
-	}
-
-	var once sync.Once
-	cleanup := func() {
-		once.Do(func() {
-			_ = os.RemoveAll(dir)
-		})
-	}
-	return path, cleanup, nil
-}
-
-// runWithTempEnvFile executes cmd with the unmodified host environment while guaranteeing
-// cleanup runs immediately on return, error, or SIGINT/SIGTERM.
-func runWithTempEnvFile(cmd *exec.Cmd, cleanup func()) error {
-	defer cleanup()
-
-	var mu sync.Mutex
-	var proc *os.Process
-
-	cancelWatch, _ := stopOnSignal(func(sig os.Signal) {
-		cleanup()
-		if sig == syscall.SIGTERM {
-			mu.Lock()
-			p := proc
-			mu.Unlock()
-			if p != nil {
-				_ = p.Signal(sig)
-			}
-		}
-	})
-	defer cancelWatch()
-
-	mu.Lock()
-	err := cmd.Start()
-	if err == nil {
-		proc = cmd.Process
-	}
-	mu.Unlock()
-	if err != nil {
-		return err
-	}
-	return cmd.Wait()
 }
 
 // resolveAttachShell selects the shell to use when attaching to a running container.

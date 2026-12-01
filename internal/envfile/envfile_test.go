@@ -363,6 +363,30 @@ func TestResolvePrecedenceAndScoping(t *testing.T) {
 		t.Error("reserved MISE_TRUSTED_CONFIG_PATHS must be ignored from passthrough_env")
 	}
 
+	// Verify invalid passthrough_env names are skipped and warned without echoing
+	resInvalidPT, err := Resolve(ResolveOptions{
+		GlobalEnvPath:    filepath.Join(tmpHome, ".glovebox", "does-not-exist"),
+		PassthroughNames: []string{"VALID_KEY", "BAD NAME", "#COMMENT", "123BAD"},
+		CheckWarnings:    true,
+		LookupEnv: func(k string) (string, bool) {
+			return "val-" + k, true
+		},
+	})
+	if err != nil {
+		t.Fatalf("Resolve(invalid passthrough) error: %v", err)
+	}
+	if len(resInvalidPT.Values) != 1 || resInvalidPT.Values["VALID_KEY"] != "val-VALID_KEY" {
+		t.Errorf("expected only VALID_KEY, got: %v", resInvalidPT.Values)
+	}
+	if len(resInvalidPT.Warnings) != 3 {
+		t.Errorf("expected 3 warnings for invalid passthrough_env names, got %d: %v", len(resInvalidPT.Warnings), resInvalidPT.Warnings)
+	}
+	for _, w := range resInvalidPT.Warnings {
+		if strings.Contains(w, "BAD NAME") || strings.Contains(w, "#COMMENT") || strings.Contains(w, "123BAD") {
+			t.Errorf("warning should not echo invalid entry: %q", w)
+		}
+	}
+
 	// Verify DisplayPath is used in ParseFile errors
 	badEnvPath := filepath.Join(tmpHome, ".glovebox", "bad.env")
 	if err := os.WriteFile(badEnvPath, []byte("not-valid-line\n"), 0600); err != nil {
