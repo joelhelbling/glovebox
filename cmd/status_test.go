@@ -151,6 +151,8 @@ type stubRuntime struct {
 	images            []string
 	listImagesErr     error
 	containerStates   map[string]*runtime.ContainerState
+	inspectQueue      []*runtime.ContainerState // answered in order, for tests that need a container to change state between inspects
+	inspectCalls      []string
 	inspectErr        error
 	containers        []runtime.ContainerInfo
 	listContainersErr error
@@ -231,8 +233,16 @@ func (s *stubRuntime) ContainerRunning(name string) bool {
 	return ok && st != nil && st.Exists && st.Running
 }
 func (s *stubRuntime) InspectContainer(name string) (*runtime.ContainerState, error) {
+	s.inspectCalls = append(s.inspectCalls, name)
 	if s.inspectErr != nil {
 		return nil, s.inspectErr
+	}
+	if len(s.inspectQueue) > 0 {
+		state := s.inspectQueue[0]
+		s.inspectQueue = s.inspectQueue[1:]
+		if state != nil {
+			return state, nil
+		}
 	}
 	if s.containerStates != nil {
 		if st, ok := s.containerStates[name]; ok && st != nil {
