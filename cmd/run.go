@@ -607,16 +607,31 @@ func createAndStartContainerWithEnv(name, imageName, hostPath, workspacePath str
 // image's default interactive shell.
 func buildRunConfig(name, imageName, hostPath, workspacePath string, remove bool, command []string, envRes *envfile.Resolution) runtime.RunConfig {
 	env := make(map[string]string)
+	var passthroughEnv []string
 	var injectedKeys []string
 	var cliKeys []string
 	if envRes != nil {
-		for k, v := range envRes.Values {
-			env[k] = v
+		for _, v := range envRes.Vars {
+			if v.Source == envfile.SourceHost {
+				// Host passthrough variables are already in the unmodified host client
+				// environment, so pass name-only `-e NAME` to inherit byte-for-byte
+				// (preserving multi-line, non-UTF-8, and large host values).
+				passthroughEnv = append(passthroughEnv, v.Name)
+			} else {
+				// Env-file and -e values travel via --env-file pipe so values stay off
+				// argv, off disk, and out of the host container CLI process environment.
+				env[v.Name] = v.Value
+			}
 		}
 		injectedKeys = envRes.Keys()
 		cliKeys = envRes.CLIOverrideKeys()
 	}
-	env["MISE_TRUSTED_CONFIG_PATHS"] = fmt.Sprintf("%s:%s/**", workspacePath, workspacePath)
+
+	// Non-secret internal variable managed by glovebox; passed via plain `-e` so runs
+	// without env files or -e flags do not need the --env-file /dev/fd/3 pipe.
+	publicEnv := map[string]string{
+		"MISE_TRUSTED_CONFIG_PATHS": fmt.Sprintf("%s:%s/**", workspacePath, workspacePath),
+	}
 
 	labels := map[string]string{
 		runtime.PassthroughEnvLabel: strings.Join(injectedKeys, ","),
@@ -626,15 +641,17 @@ func buildRunConfig(name, imageName, hostPath, workspacePath string, remove bool
 	}
 
 	return runtime.RunConfig{
-		ContainerName: name,
-		ImageName:     imageName,
-		HostPath:      hostPath,
-		WorkspacePath: workspacePath,
-		Env:           env,
-		Labels:        labels,
-		Hostname:      "glovebox",
-		Remove:        remove,
-		Command:       command,
+		ContainerName:  name,
+		ImageName:      imageName,
+		HostPath:       hostPath,
+		WorkspacePath:  workspacePath,
+		Env:            env,
+		PassthroughEnv: passthroughEnv,
+		PublicEnv:      publicEnv,
+		Labels:         labels,
+		Hostname:       "glovebox",
+		Remove:         remove,
+		Command:        command,
 	}
 }
 

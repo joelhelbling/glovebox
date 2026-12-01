@@ -168,16 +168,12 @@ func dockerRunArgs(ttyFlag string, cfg RunConfig) []string {
 		}
 	}
 
-	if len(cfg.Env) > 0 {
-		// Pass all resolved environment variables via --env-file backed by a pipe
-		// (cmd.ExtraFiles[0] -> /dev/fd/3). This keeps secret values out of CLI argv
-		// (ps / /proc/<pid>/cmdline), off disk, and out of the host docker CLI's own
-		// environment (so container variables like DOCKER_HOST or LD_PRELOAD cannot
-		// affect the host client). Both `docker run` and `docker create` accept
-		// `--env-file` (verified against `docker run --help`, `docker create --help`,
-		// and live Docker 29.10.1 with /dev/fd/3).
-		args = append(args, "--env-file", envPipeFDPath)
-	}
+	// Pass PublicEnv via `-e KEY=VALUE`, host-inherited PassthroughEnv via name-only
+	// `-e NAME` (Docker inherits name-only entries from the unmodified host environment,
+	// preserving multi-line and arbitrary-size host values), and env-file/-e values via
+	// `--env-file /dev/fd/3` backed by a pipe on cmd.ExtraFiles[0] (verified against
+	// `docker run --help`, `docker create --help`, and live Docker 29.10.1).
+	args = appendRunEnvArgs(args, cfg)
 
 	args = append(args, cfg.ImageName)
 	args = append(args, cfg.Command...)
@@ -198,7 +194,7 @@ func dockerRunArgs(ttyFlag string, cfg RunConfig) []string {
 // the ExecCommand this call is paired with) reuses the container. The start of that container is
 // guarded where it happens, in ExecCommand.
 func (d *DockerRuntime) CreateDetached(cfg RunConfig) error {
-	envPayload, err := formatEnvFile(cfg.Env)
+	envPayload, err := formatEnvFile(cfg.Env, envFileOptions{})
 	if err != nil {
 		return err
 	}
@@ -369,7 +365,7 @@ func (d *DockerRuntime) stopQuickly(name string) error {
 }
 
 func (d *DockerRuntime) RunInteractive(cfg RunConfig) error {
-	envPayload, err := formatEnvFile(cfg.Env)
+	envPayload, err := formatEnvFile(cfg.Env, envFileOptions{})
 	if err != nil {
 		return err
 	}

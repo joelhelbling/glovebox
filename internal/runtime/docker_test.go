@@ -308,37 +308,53 @@ func TestDockerRuntime_buildRunArgs(t *testing.T) {
 		}
 	})
 
-	t.Run("env vars pass via --env-file pipe (never in argv)", func(t *testing.T) {
+	t.Run("env vars pass via --env-file pipe, passthrough via name-only -e, public via -e KEY=VALUE", func(t *testing.T) {
 		args := rt.buildRunArgs(RunConfig{
-			ContainerName: "test",
-			ImageName:     "test:latest",
-			HostPath:      "/path",
-			WorkspacePath: "/workspace",
-			Env:           map[string]string{"API_KEY": "super-secret-value-123", "FOO": "bar-secret-456"},
+			ContainerName:  "test",
+			ImageName:      "test:latest",
+			HostPath:       "/path",
+			WorkspacePath:  "/workspace",
+			Env:            map[string]string{"API_KEY": "super-secret-value-123", "FOO": "bar-secret-456"},
+			PassthroughEnv: []string{"HOST_PEM", "FOO", "HOST_PEM"}, // FOO overridden by Env; duplicate HOST_PEM deduped
+			PublicEnv:      map[string]string{"MISE_TRUSTED_CONFIG_PATHS": "/workspace:/workspace/**"},
 		})
 
 		argsStr := strings.Join(args, " ")
 		if !strings.Contains(argsStr, "--env-file "+envPipeFDPath) {
 			t.Errorf("expected --env-file %s in args, got: %s", envPipeFDPath, argsStr)
 		}
+		if !strings.Contains(argsStr, "-e MISE_TRUSTED_CONFIG_PATHS=/workspace:/workspace/**") {
+			t.Errorf("expected public env flag in args, got: %s", argsStr)
+		}
+		if strings.Count(argsStr, "-e HOST_PEM") != 1 {
+			t.Errorf("expected single name-only -e HOST_PEM in args, got: %s", argsStr)
+		}
+		if strings.Contains(argsStr, "-e FOO") {
+			t.Errorf("overridden passthrough var FOO must not be passed as -e FOO: %s", argsStr)
+		}
 		if strings.Contains(argsStr, "super-secret-value-123") || strings.Contains(argsStr, "bar-secret-456") {
 			t.Errorf("argv leaked secret value: %s", argsStr)
 		}
-		if strings.Contains(argsStr, " -e ") {
-			t.Errorf("unexpected -e flag in args when using --env-file: %s", argsStr)
-		}
 	})
 
-	t.Run("empty env omits --env-file", func(t *testing.T) {
+	t.Run("empty Env omits --env-file even with PublicEnv and PassthroughEnv", func(t *testing.T) {
 		args := rt.buildRunArgs(RunConfig{
-			ContainerName: "test",
-			ImageName:     "test:latest",
-			HostPath:      "/path",
-			WorkspacePath: "/workspace",
+			ContainerName:  "test",
+			ImageName:      "test:latest",
+			HostPath:       "/path",
+			WorkspacePath:  "/workspace",
+			PassthroughEnv: []string{"HOST_PEM"},
+			PublicEnv:      map[string]string{"MISE_TRUSTED_CONFIG_PATHS": "/workspace:/workspace/**"},
 		})
 		argsStr := strings.Join(args, " ")
 		if strings.Contains(argsStr, "--env-file") {
 			t.Errorf("unexpected --env-file when Env is empty: %s", argsStr)
+		}
+		if !strings.Contains(argsStr, "-e HOST_PEM") {
+			t.Errorf("expected -e HOST_PEM in args, got: %s", argsStr)
+		}
+		if !strings.Contains(argsStr, "-e MISE_TRUSTED_CONFIG_PATHS=/workspace:/workspace/**") {
+			t.Errorf("expected public env flag in args, got: %s", argsStr)
 		}
 	})
 
@@ -680,7 +696,7 @@ exit 0`)
 
 func TestFormatEnvFile(t *testing.T) {
 	t.Run("empty map returns nil", func(t *testing.T) {
-		payload, err := formatEnvFile(nil)
+		payload, err := formatEnvFile(nil, envFileOptions{})
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -697,7 +713,7 @@ func TestFormatEnvFile(t *testing.T) {
 			"K_EQ":     "a=b==c",
 			"K_DOLLAR": "$HOME ${USER} $(id)",
 			"K_EMPTY":  "",
-		})
+		}, envFileOptions{})
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -716,7 +732,7 @@ func TestFormatEnvFile(t *testing.T) {
 
 	t.Run("rejects newlines without echoing secret value", func(t *testing.T) {
 		secret := "line1-SECRET-VAL\nline2-SECRET-VAL"
-		_, err := formatEnvFile(map[string]string{"PEM_KEY": secret})
+		_, err := formatEnvFile(map[string]string{"PEM_KEY": secret}, envFileOptions{})
 		if err == nil {
 			t.Fatal("expected error for newline in value")
 		}
@@ -727,7 +743,7 @@ func TestFormatEnvFile(t *testing.T) {
 			t.Errorf("error leaked secret value: %v", err)
 		}
 
-		_, errCR := formatEnvFile(map[string]string{"CR_KEY": "a\rSECRET-CR"})
+		_, errCR := formatEnvFile(map[string]string{"CR_KEY": "a\rSECRET-CR"}, envFileOptions{})
 		if errCR == nil {
 			t.Fatal("expected error for CR in value")
 		}
@@ -737,7 +753,7 @@ func TestFormatEnvFile(t *testing.T) {
 	})
 
 	t.Run("rejects NUL byte without echoing secret value", func(t *testing.T) {
-		_, err := formatEnvFile(map[string]string{"NUL_KEY": "abc\x00SECRET-NUL"})
+		_, err := formatEnvFile(map[string]string{"NUL_KEY": "abc\x00SECRET-NUL"}, envFileOptions{})
 		if err == nil {
 			t.Fatal("expected error for NUL byte in value")
 		}
@@ -746,6 +762,70 @@ func TestFormatEnvFile(t *testing.T) {
 		}
 		if strings.Contains(err.Error(), "SECRET-NUL") {
 			t.Errorf("error leaked secret value: %v", err)
+		}
+	})
+
+	t.Run("rejects invalid UTF-8 without echoing secret bytes", func(t *testing.T) {
+		_, err := formatEnvFile(map[string]string{"BAD_UTF8": "SEKRIT\xff\xfeTAIL"}, envFileOptions{})
+		if err == nil {
+			t.Fatal("expected error for invalid UTF-8 value")
+		}
+		if !strings.Contains(err.Error(), "BAD_UTF8") || !strings.Contains(err.Error(), "UTF-8") {
+			t.Errorf("expected name-only UTF-8 error, got: %v", err)
+		}
+		if strings.Contains(err.Error(), "SEKRIT") || strings.Contains(err.Error(), "TAIL") {
+			t.Errorf("error leaked secret value: %v", err)
+		}
+	})
+
+	t.Run("enforces 64 KiB line limit with name-only error", func(t *testing.T) {
+		// Exact max allowed: len("K") + 1 + 65533 == 65535 (< 65536)
+		maxOK := strings.Repeat("a", maxEnvFileLineBytes-len("K")-2)
+		if _, err := formatEnvFile(map[string]string{"K": maxOK}, envFileOptions{}); err != nil {
+			t.Fatalf("expected 65535-byte line to succeed, got: %v", err)
+		}
+
+		// One byte over: len("BIG_VAR") + 1 + len(val) == 65536
+		tooBig := "SEKRIT-PREFIX-" + strings.Repeat("A", maxEnvFileLineBytes)
+		_, err := formatEnvFile(map[string]string{"BIG_VAR": tooBig}, envFileOptions{})
+		if err == nil {
+			t.Fatal("expected error for line >= 65536 bytes")
+		}
+		if !strings.Contains(err.Error(), "BIG_VAR") || !strings.Contains(err.Error(), "64 KiB") {
+			t.Errorf("expected name-only 64 KiB error, got: %v", err)
+		}
+		if strings.Contains(err.Error(), "SEKRIT-PREFIX") {
+			t.Errorf("error leaked secret value: %v", err)
+		}
+	})
+
+	t.Run("Unicode newlines allowed for Docker and rejected for Apple without echoing value", func(t *testing.T) {
+		cases := []struct {
+			name string
+			ch   string
+		}{
+			{"VT", "\v"},
+			{"FF", "\f"},
+			{"NEL", "\u0085"},
+			{"LS", "\u2028"},
+			{"PS", "\u2029"},
+		}
+		for _, tc := range cases {
+			val := "SEKRIT-BEFORE" + tc.ch + "SEKRIT-AFTER"
+			if _, err := formatEnvFile(map[string]string{"UNI_KEY": val}, envFileOptions{rejectUnicodeNewlines: false}); err != nil {
+				t.Errorf("%s: Docker formatEnvFile should accept %q, got: %v", tc.name, tc.ch, err)
+			}
+			_, err := formatEnvFile(map[string]string{"UNI_KEY": val}, envFileOptions{rejectUnicodeNewlines: true})
+			if err == nil {
+				t.Errorf("%s: Apple formatEnvFile must reject %q", tc.name, tc.ch)
+				continue
+			}
+			if !strings.Contains(err.Error(), "UNI_KEY") {
+				t.Errorf("%s: expected variable name in error, got: %v", tc.name, err)
+			}
+			if strings.Contains(err.Error(), "SEKRIT") {
+				t.Errorf("%s: error leaked secret value: %v", tc.name, err)
+			}
 		}
 	})
 }
@@ -887,7 +967,11 @@ exit 0`, capturedPayload, capturedHostEnv))
 				"API_SECRET":  "docker-secret-999",
 				"DOCKER_HOST": "tcp://127.0.0.1:1",
 				"LD_PRELOAD":  "/nonexistent/evil.so",
-				"LARGE_VAL":   strings.Repeat("x", 128*1024), // exceeds typical 64KB OS pipe buffer
+				// Three 48 KiB values (~144 KiB total) exceed the 64 KiB OS pipe buffer
+				// while each individual line stays below Docker's 64 KiB line limit.
+				"LARGE_1": strings.Repeat("x", 48*1024),
+				"LARGE_2": strings.Repeat("y", 48*1024),
+				"LARGE_3": strings.Repeat("z", 48*1024),
 			},
 		})
 		if err != nil {
@@ -920,8 +1004,94 @@ exit 0`, capturedPayload, capturedHostEnv))
 		if !strings.Contains(string(gotPayload), "API_SECRET=docker-secret-999\n") ||
 			!strings.Contains(string(gotPayload), "DOCKER_HOST=tcp://127.0.0.1:1\n") ||
 			!strings.Contains(string(gotPayload), "LD_PRELOAD=/nonexistent/evil.so\n") ||
-			!strings.Contains(string(gotPayload), "LARGE_VAL="+strings.Repeat("x", 128*1024)+"\n") {
+			!strings.Contains(string(gotPayload), "LARGE_1="+strings.Repeat("x", 48*1024)+"\n") ||
+			!strings.Contains(string(gotPayload), "LARGE_2="+strings.Repeat("y", 48*1024)+"\n") ||
+			!strings.Contains(string(gotPayload), "LARGE_3="+strings.Repeat("z", 48*1024)+"\n") {
 			t.Errorf("payload missing expected entries (len=%d)", len(gotPayload))
+		}
+	})
+
+	t.Run("multi-line host passthrough inherits from unmodified host env while file override beats same-named host var", func(t *testing.T) {
+		pem := "-----BEGIN PRIVATE KEY-----\nline1\nline2\n-----END PRIVATE KEY-----"
+		t.Setenv("PT_PEM", pem)
+		t.Setenv("SHARED_KEY", "host-value")
+
+		tmp := t.TempDir()
+		capturedPayload := filepath.Join(tmp, "env-payload")
+		capturedPT := filepath.Join(tmp, "pt-val")
+		logPath := withFakeCLIScript(t, "docker", fmt.Sprintf(`
+env_file=""
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "--env-file" ]; then
+    env_file="$arg"
+    break
+  fi
+  prev="$arg"
+done
+if [ -n "$env_file" ]; then
+  cat "$env_file" > %q
+fi
+printf '%%s' "${PT_PEM-}" > %q
+exit 0`, capturedPayload, capturedPT))
+
+		err := NewDocker(Stdio{}).RunInteractive(RunConfig{
+			ContainerName:  "c",
+			ImageName:      "img:1",
+			HostPath:       "/p",
+			WorkspacePath:  "/p",
+			Env:            map[string]string{"SHARED_KEY": "file-beats-host"},
+			PassthroughEnv: []string{"PT_PEM", "SHARED_KEY"},
+		})
+		if err != nil {
+			t.Fatalf("RunInteractive: %v", err)
+		}
+
+		calls := fakeCLICalls(t, logPath)
+		if len(calls) != 1 {
+			t.Fatalf("expected 1 docker call, got %q", calls)
+		}
+		if !strings.Contains(calls[0], "-e PT_PEM") {
+			t.Errorf("expected name-only -e PT_PEM in argv, got: %s", calls[0])
+		}
+		if strings.Contains(calls[0], "-e SHARED_KEY") {
+			t.Errorf("overridden SHARED_KEY must not be passed as -e SHARED_KEY: %s", calls[0])
+		}
+		if strings.Contains(calls[0], "BEGIN PRIVATE KEY") || strings.Contains(calls[0], "file-beats-host") {
+			t.Errorf("argv leaked secret value: %s", calls[0])
+		}
+
+		gotPT, err := os.ReadFile(capturedPT)
+		if err != nil || string(gotPT) != pem {
+			t.Errorf("host PT_PEM = (%q, %v), want %q", string(gotPT), err, pem)
+		}
+		gotPayload, err := os.ReadFile(capturedPayload)
+		if err != nil || string(gotPayload) != "SHARED_KEY=file-beats-host\n" {
+			t.Errorf("--env-file payload = (%q, %v), want %q", string(gotPayload), err, "SHARED_KEY=file-beats-host\n")
+		}
+	})
+
+	t.Run("wrapper leaving background child holding fd 3 does not stall after CLI exits", func(t *testing.T) {
+		withFakeCLIScript(t, "docker", "(sleep 5 >/dev/null 2>&1 &); exit 7")
+
+		start := time.Now()
+		err := NewDocker(Stdio{}).RunInteractive(RunConfig{
+			ContainerName: "c",
+			ImageName:     "img:1",
+			Command:       []string{"true"},
+			Env: map[string]string{
+				"BIG_1": strings.Repeat("a", 48*1024),
+				"BIG_2": strings.Repeat("b", 48*1024),
+				"BIG_3": strings.Repeat("c", 48*1024),
+			},
+		})
+		elapsed := time.Since(start)
+		var status *CommandExitError
+		if !errors.As(err, &status) || status.Code != 7 {
+			t.Fatalf("expected CommandExitError{7}, got %v", err)
+		}
+		if elapsed >= 2*time.Second {
+			t.Errorf("RunInteractive stalled for %v waiting on background child holding fd 3", elapsed)
 		}
 	})
 
