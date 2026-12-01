@@ -733,6 +733,8 @@ func TestValidatePersistPath(t *testing.T) {
 		{"~/.local/share/opencode", ".local/share/opencode"},
 		{"~/.config/opencode", ".config/opencode"},
 		{"~/.config/fish/conf.d", ".config/fish/conf.d"},
+		{"~/.config/foo.bar", ".config/foo.bar"},
+		{"/home/dev/.config/opencode/", ".config/opencode"},
 	}
 
 	for _, tc := range valid {
@@ -760,10 +762,8 @@ func TestValidatePersistPath(t *testing.T) {
 		".claude",
 		"~/.claude/../.ssh",
 		"/home/dev/../etc/passwd",
-		"~/.claude.json",
-		"~/.claude/settings.json",
-		"~/.gemini/oauth_creds.json",
-		"~/.config/opencode/auth.json",
+		"~/.claude:bad",
+		"~/.claude,bad",
 		"~\\claude",
 	}
 
@@ -849,12 +849,53 @@ func TestAIModsPersistAndLocalValidation(t *testing.T) {
 			t.Errorf("Persist = %v, want [~/.good-agent]", m.Persist)
 		}
 
-		badYAML := "name: bad-agent\ndescription: Bad\ncategory: custom\npersist:\n  - ~/.bad.json\n"
+		badYAML := "name: bad-agent\ndescription: Bad\ncategory: custom\npersist:\n  - ~/.bad/../escape\n"
 		if err := os.WriteFile(filepath.Join(localDir, "bad-agent.yaml"), []byte(badYAML), 0644); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := Load("custom/bad-agent"); err == nil {
-			t.Fatal("expected error loading local mod with file-looking persist entry")
+			t.Fatal("expected error loading local mod with invalid persist entry")
+		}
+
+		// Non-persist filesystem error (ENOTDIR when .glovebox/mods/ai is a file) falls through to embedded mod.
+		if err := os.WriteFile(filepath.Join(tmpHome, ".glovebox", "mods", "ai"), []byte("not-a-dir"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if m, err := Load("ai/claude-code"); err != nil || m.Name != "claude-code" {
+			t.Errorf("Load(ai/claude-code) with ENOTDIR local path should fall through to embedded, got (%v, %v)", m, err)
+		}
+	})
+
+	t.Run("LoadMultipleInDir resolves transitive requires from project-local mods", func(t *testing.T) {
+		tmpHome := t.TempDir()
+		t.Setenv("HOME", tmpHome)
+		projDir := t.TempDir()
+
+		modsDir := filepath.Join(projDir, ".glovebox", "mods", "custom")
+		if err := os.MkdirAll(modsDir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		depYAML := "name: dep-agent\ndescription: Dep\ncategory: custom\npersist:\n  - ~/.dep-agent\n"
+		topYAML := "name: top-tool\ndescription: Top\ncategory: custom\nrequires:\n  - custom/dep-agent\n"
+		if err := os.WriteFile(filepath.Join(modsDir, "dep-agent.yaml"), []byte(depYAML), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(modsDir, "top-tool.yaml"), []byte(topYAML), 0644); err != nil {
+			t.Fatal(err)
+		}
+
+		mods, err := LoadMultipleInDir(projDir, []string{"custom/top-tool"})
+		if err != nil {
+			t.Fatalf("LoadMultipleInDir error: %v", err)
+		}
+		foundDep := false
+		for _, m := range mods {
+			if m.Name == "dep-agent" && len(m.Persist) == 1 && m.Persist[0] == "~/.dep-agent" {
+				foundDep = true
+			}
+		}
+		if !foundDep {
+			t.Errorf("expected transitive dependency dep-agent with persist, got: %+v", mods)
 		}
 	})
 }

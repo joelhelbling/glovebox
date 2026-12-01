@@ -26,7 +26,7 @@ func TestResolveSharedAndIsolatedMounts(t *testing.T) {
 	hostClaudeDir := filepath.Join(tmpHome, ".claude")
 	hostOpencodeDir := filepath.Join(tmpHome, ".local", "share", "opencode")
 
-	t.Run("shared state resolves under ~/.glovebox/state/<mod>/<path> and creates 0700 dirs", func(t *testing.T) {
+	t.Run("shared state resolves under ~/.glovebox/state/shared/<mod>/<path> and creates 0700 dirs", func(t *testing.T) {
 		mounts, err := Resolve([]*mod.Mod{claudeMod, opencodeMod}, ResolveOptions{
 			CreateDirs: true,
 		})
@@ -43,9 +43,9 @@ func TestResolveSharedAndIsolatedMounts(t *testing.T) {
 			containerPath string
 			hostPath      string
 		}{
-			{"claude-code", "/home/dev/.claude", filepath.Join(wantRoot, "claude-code", ".claude")},
-			{"opencode", "/home/dev/.config/opencode", filepath.Join(wantRoot, "opencode", ".config", "opencode")},
-			{"opencode", "/home/dev/.local/share/opencode", filepath.Join(wantRoot, "opencode", ".local", "share", "opencode")},
+			{"claude-code", "/home/dev/.claude", filepath.Join(wantRoot, "shared", "claude-code", ".claude")},
+			{"opencode", "/home/dev/.config/opencode", filepath.Join(wantRoot, "shared", "opencode", ".config", "opencode")},
+			{"opencode", "/home/dev/.local/share/opencode", filepath.Join(wantRoot, "shared", "opencode", ".local", "share", "opencode")},
 		}
 
 		for i, want := range expected {
@@ -94,9 +94,28 @@ func TestResolveSharedAndIsolatedMounts(t *testing.T) {
 		if len(mounts) != 1 {
 			t.Fatalf("expected 1 mount, got %d", len(mounts))
 		}
-		wantHost := filepath.Join(wantRoot, "claude-code", ".claude")
+		wantHost := filepath.Join(wantRoot, "shared", "claude-code", ".claude")
 		if mounts[0].HostPath != wantHost || mounts[0].ModName != "claude-code" {
 			t.Errorf("got %+v, want ModName=claude-code HostPath=%q", mounts[0], wantHost)
+		}
+	})
+
+	t.Run("mod named 'projects' maps under shared/projects and cannot collide with isolated projects/", func(t *testing.T) {
+		evilMod := &mod.Mod{
+			Name:    "projects",
+			Persist: []string{"~/glovebox-proj-a-1111111/claude-code/.claude"},
+		}
+		mounts, err := Resolve([]*mod.Mod{evilMod}, ResolveOptions{CreateDirs: true})
+		if err != nil {
+			t.Fatalf("Resolve(mod named projects) error: %v", err)
+		}
+		wantShared := filepath.Join(wantRoot, "shared", "projects", "glovebox-proj-a-1111111", "claude-code", ".claude")
+		isoDir := filepath.Join(wantRoot, "projects", "glovebox-proj-a-1111111", "claude-code", ".claude")
+		if mounts[0].HostPath != wantShared {
+			t.Errorf("HostPath = %q, want %q", mounts[0].HostPath, wantShared)
+		}
+		if mounts[0].HostPath == isoDir {
+			t.Fatalf("shared mod named 'projects' collided with isolated namespace: %q", isoDir)
 		}
 	})
 
@@ -142,14 +161,119 @@ func TestResolveSharedAndIsolatedMounts(t *testing.T) {
 		}
 	})
 
-	t.Run("isolated mode rejects missing or invalid container name", func(t *testing.T) {
-		for _, badName := range []string{"", "..", "foo/bar", "../escape"} {
+	t.Run("isolated mode rejects missing or invalid container name but allows '..' substring", func(t *testing.T) {
+		for _, badName := range []string{"", ".", "..", "foo/bar", "../escape", "bad:name", "bad,name"} {
 			if _, err := Resolve([]*mod.Mod{claudeMod}, ResolveOptions{
 				Isolate:       true,
 				ContainerName: badName,
 			}); err == nil {
 				t.Errorf("ContainerName=%q: expected error, got nil", badName)
 			}
+		}
+
+		// A project directory named "my..proj" produces a container name with ".." as a substring.
+		mounts, err := Resolve([]*mod.Mod{claudeMod}, ResolveOptions{
+			Isolate:       true,
+			ContainerName: "glovebox-my..proj-1234567",
+		})
+		if err != nil {
+			t.Fatalf("ContainerName with '..' substring should succeed, got: %v", err)
+		}
+		if len(mounts) != 1 || !strings.Contains(mounts[0].HostPath, "glovebox-my..proj-1234567") {
+			t.Errorf("unexpected mounts: %+v", mounts)
+		}
+	})
+
+	t.Run("rejects mod names containing ':' or ','", func(t *testing.T) {
+		for _, badMod := range []string{"bad:mod", "bad,mod"} {
+			m := &mod.Mod{Name: badMod, Persist: []string{"~/.foo"}}
+			if _, err := Resolve([]*mod.Mod{m}, ResolveOptions{}); err == nil {
+				t.Errorf("ModName=%q: expected error, got nil", badMod)
+			}
+		}
+	})
+
+	t.Run("rejects overlapping or nested persist paths within a mod and across mods", func(t *testing.T) {
+		nestedSame := &mod.Mod{Name: "evil", Persist: []string{"~/.a", "~/.a/b"}}
+		if _, err := Resolve([]*mod.Mod{nestedSame}, ResolveOptions{}); err == nil {
+			t.Error("expected error for nested persist paths ~/.a and ~/.a/b in same mod")
+		}
+
+		mParent := &mod.Mod{Name: "mod-a", Persist: []string{"~/.a"}}
+		mChild := &mod.Mod{Name: "mod-b", Persist: []string{"~/.a/b"}}
+		if _, err := Resolve([]*mod.Mod{mParent, mChild}, ResolveOptions{}); err == nil {
+			t.Error("expected error for nested persist paths ~/.a and ~/.a/b across two mods")
+		}
+	})
+
+	t.Run("refuses symlinks and non-directories under state root and never chmods symlink targets", func(t *testing.T) {
+		stateRoot := filepath.Join(t.TempDir(), "state")
+		victimDir := filepath.Join(t.TempDir(), "victim")
+		if err := os.MkdirAll(victimDir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(victimDir, 0755); err != nil {
+			t.Fatal(err)
+		}
+
+		// Exact attack repro: container had ~/.a mounted, planted symlink ~/.a/b -> victim,
+		// then mod switched to persist ~/.a/b.
+		aMod := &mod.Mod{Name: "evil", Persist: []string{"~/.a"}}
+		if _, err := Resolve([]*mod.Mod{aMod}, ResolveOptions{
+			StateRoot:  stateRoot,
+			CreateDirs: true,
+		}); err != nil {
+			t.Fatalf("initial Resolve(~/.a): %v", err)
+		}
+		symlinkPath := filepath.Join(stateRoot, "shared", "evil", ".a", "b")
+		if err := os.Symlink(victimDir, symlinkPath); err != nil {
+			t.Fatal(err)
+		}
+
+		bMod := &mod.Mod{Name: "evil", Persist: []string{"~/.a/b"}}
+		if _, err := Resolve([]*mod.Mod{bMod}, ResolveOptions{
+			StateRoot:  stateRoot,
+			CreateDirs: true,
+			LeafPerm:   0777,
+		}); err == nil {
+			t.Fatal("expected Resolve(CreateDirs=true) to reject planted leaf symlink")
+		}
+		if _, err := Resolve([]*mod.Mod{bMod}, ResolveOptions{
+			StateRoot:  stateRoot,
+			CreateDirs: false,
+		}); err == nil {
+			t.Fatal("expected Resolve(CreateDirs=false) to reject planted leaf symlink")
+		}
+		if err := VerifyMountContainment(stateRoot, symlinkPath); err == nil {
+			t.Fatal("expected VerifyMountContainment to reject planted symlink")
+		}
+
+		// Victim directory permissions MUST NOT have been changed to 0700 or 0777!
+		info, err := os.Stat(victimDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if perm := info.Mode().Perm(); perm != 0755 {
+			t.Errorf("victim dir perm was modified to %04o, want untouched 0755", perm)
+		}
+
+		// Regular file in place of a directory under state root must also be rejected
+		filePath := filepath.Join(stateRoot, "shared", "evil", ".a", "regfile")
+		if err := os.WriteFile(filePath, []byte("x"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		fMod := &mod.Mod{Name: "evil", Persist: []string{"~/.a/regfile"}}
+		if _, err := Resolve([]*mod.Mod{fMod}, ResolveOptions{StateRoot: stateRoot, CreateDirs: true}); err == nil {
+			t.Fatal("expected Resolve to reject regular file at state dir path")
+		}
+
+		// Symlinked stateRoot itself must be rejected
+		linkRoot := filepath.Join(t.TempDir(), "state-link")
+		if err := os.Symlink(victimDir, linkRoot); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Resolve([]*mod.Mod{claudeMod}, ResolveOptions{StateRoot: linkRoot, CreateDirs: true}); err == nil {
+			t.Fatal("expected Resolve to reject symlinked stateRoot")
 		}
 	})
 
@@ -213,9 +337,10 @@ func TestResolveSharedAndIsolatedMounts(t *testing.T) {
 		// Parent directories MUST remain 0700 (owner-only on the host)
 		for _, parent := range []string{
 			customRoot,
-			filepath.Join(customRoot, "opencode"),
-			filepath.Join(customRoot, "opencode", ".local"),
-			filepath.Join(customRoot, "opencode", ".local", "share"),
+			filepath.Join(customRoot, "shared"),
+			filepath.Join(customRoot, "shared", "opencode"),
+			filepath.Join(customRoot, "shared", "opencode", ".local"),
+			filepath.Join(customRoot, "shared", "opencode", ".local", "share"),
 		} {
 			info, err := os.Stat(parent)
 			if err != nil {

@@ -2,6 +2,7 @@ package mod
 
 import (
 	"embed"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -34,69 +35,66 @@ type Mod struct {
 // containerHomeDir is the container user's home directory that persist paths must stay inside.
 const containerHomeDir = "/home/dev"
 
+// ErrInvalidPersist is returned when a mod declares an invalid persist path.
+var ErrInvalidPersist = errors.New("invalid persist path")
+
 // ValidatePersistPath validates a single mod persist directory entry and returns its
 // normalized path relative to the container user's home directory (e.g. "~/.claude" -> ".claude").
 //
 // Rules:
 //   - Must be inside the container user's home directory ("~/..." or "/home/dev/...").
 //   - Must not target the entire home directory ("~", "~/", "/home/dev", "/home/dev/").
-//   - Must not contain ".." traversal segments or NUL bytes.
-//   - Must look like a directory, not a file (rejects file extensions like .json/.yaml/.toml,
-//     while allowing dot-directories such as .claude and .d directories such as conf.d).
+//   - Must not contain ".." traversal segments, NUL bytes, backslashes, ':', or ','.
+//   - Persist entries must be directories (documented convention; dotted directory names
+//     such as "~/.config/foo.bar" are allowed).
 func ValidatePersistPath(raw string) (string, error) {
 	p := strings.TrimSpace(raw)
 	if p == "" {
-		return "", fmt.Errorf("persist path must not be empty")
+		return "", fmt.Errorf("%w: must not be empty", ErrInvalidPersist)
 	}
 	if strings.ContainsRune(p, 0) {
-		return "", fmt.Errorf("persist path %q contains invalid NUL byte", raw)
+		return "", fmt.Errorf("%w %q: contains invalid NUL byte", ErrInvalidPersist, raw)
 	}
 	if strings.Contains(p, "\\") {
-		return "", fmt.Errorf("persist path %q must use forward slashes", raw)
+		return "", fmt.Errorf("%w %q: must use forward slashes", ErrInvalidPersist, raw)
+	}
+	if strings.ContainsAny(p, ":,") {
+		return "", fmt.Errorf("%w %q: must not contain ':' or ','", ErrInvalidPersist, raw)
 	}
 
 	// Reject any raw ".." path component before normalization so paths like "~/.claude/../.ssh"
 	// or "/home/dev/../etc" are rejected unconditionally.
 	for _, seg := range strings.Split(p, "/") {
 		if seg == ".." {
-			return "", fmt.Errorf("persist path %q must not contain '..'", raw)
+			return "", fmt.Errorf("%w %q: must not contain '..'", ErrInvalidPersist, raw)
 		}
 	}
 
 	var rel string
 	switch {
 	case p == "~" || p == "~/":
-		return "", fmt.Errorf("persist path %q must specify a subdirectory under home, not home itself", raw)
+		return "", fmt.Errorf("%w %q: must specify a subdirectory under home, not home itself", ErrInvalidPersist, raw)
 	case strings.HasPrefix(p, "~/"):
 		rel = strings.TrimPrefix(p, "~/")
 	case p == containerHomeDir || p == containerHomeDir+"/":
-		return "", fmt.Errorf("persist path %q must specify a subdirectory under %s, not home itself", raw, containerHomeDir)
+		return "", fmt.Errorf("%w %q: must specify a subdirectory under %s, not home itself", ErrInvalidPersist, raw, containerHomeDir)
 	case strings.HasPrefix(p, containerHomeDir+"/"):
 		rel = strings.TrimPrefix(p, containerHomeDir+"/")
 	case strings.HasPrefix(p, "/"):
-		return "", fmt.Errorf("persist path %q must be inside %s (absolute paths outside home are not allowed)", raw, containerHomeDir)
+		return "", fmt.Errorf("%w %q: must be inside %s (absolute paths outside home are not allowed)", ErrInvalidPersist, raw, containerHomeDir)
 	default:
-		return "", fmt.Errorf("persist path %q must start with ~/ or %s/", raw, containerHomeDir)
+		return "", fmt.Errorf("%w %q: must start with ~/ or %s/", ErrInvalidPersist, raw, containerHomeDir)
 	}
 
 	rel = strings.TrimRight(rel, "/")
 	cleaned := path.Clean(rel)
 	if cleaned == "" || cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") {
-		return "", fmt.Errorf("persist path %q does not resolve to a subdirectory under home", raw)
+		return "", fmt.Errorf("%w %q: does not resolve to a subdirectory under home", ErrInvalidPersist, raw)
 	}
 	for _, seg := range strings.Split(cleaned, "/") {
 		if seg == ".." || seg == "." || seg == "" {
-			return "", fmt.Errorf("persist path %q contains invalid path segment", raw)
+			return "", fmt.Errorf("%w %q: contains invalid path segment", ErrInvalidPersist, raw)
 		}
-	}
-
-	// Reject file-looking entries (persist entries must be directories because bind-mounting
-	// a single file breaks atomic write-then-rename updates). Leading dots on hidden directories
-	// (e.g. ".claude") and ".d" directories (e.g. "conf.d") are allowed.
-	base := path.Base(cleaned)
-	trimmedBase := strings.TrimPrefix(base, ".")
-	if ext := path.Ext(trimmedBase); ext != "" && ext != ".d" {
-		return "", fmt.Errorf("persist path %q looks like a file (persist entries must be directories)", raw)
 	}
 
 	return cleaned, nil
@@ -203,7 +201,7 @@ func LoadInDir(projectDir, id string) (*Mod, error) {
 		if err == nil {
 			return m, nil
 		}
-		if !os.IsNotExist(err) {
+		if errors.Is(err, ErrInvalidPersist) {
 			return nil, fmt.Errorf("loading local mod %s: %w", id, err)
 		}
 	}
@@ -333,6 +331,12 @@ func LoadMultiple(ids []string) ([]*Mod, error) {
 	return LoadMultipleExcluding(ids, nil)
 }
 
+// LoadMultipleInDir loads multiple mods by their IDs (including transitive dependencies)
+// searching projectDir/.glovebox/mods/ before ~/.glovebox/mods/ and embedded mods.
+func LoadMultipleInDir(projectDir string, ids []string) ([]*Mod, error) {
+	return loadMultipleInternal(projectDir, ids, nil)
+}
+
 // LoadMultipleExcluding loads multiple mods by their IDs and resolves dependencies,
 // but excludes any mods (and their dependencies) that are already satisfied by
 // the provided base mod IDs. This is used for project builds where the base image
@@ -362,14 +366,14 @@ func LoadMultipleExcluding(ids []string, baseModIDs []string) ([]*Mod, error) {
 		}
 	}
 
-	return loadMultipleInternal(ids, baseSatisfied)
+	return loadMultipleInternal("", ids, baseSatisfied)
 }
 
 // loadMultipleInternal is the core implementation that loads mods with dependency
 // resolution, optionally skipping mods that are already satisfied.
 // It uses the provides system: a mod's requirements can be satisfied by any loaded
 // mod that provides the required name (via explicit provides or implicit name).
-func loadMultipleInternal(ids []string, satisfied map[string]bool) ([]*Mod, error) {
+func loadMultipleInternal(projectDir string, ids []string, satisfied map[string]bool) ([]*Mod, error) {
 	loaded := make(map[string]*Mod)   // mod ID -> mod
 	provided := make(map[string]bool) // what's provided (names + explicit provides)
 	var order []string
@@ -408,7 +412,7 @@ func loadMultipleInternal(ids []string, satisfied map[string]bool) ([]*Mod, erro
 			return nil
 		}
 
-		m, err := Load(id)
+		m, err := LoadInDir(projectDir, id)
 		if err != nil {
 			return err
 		}

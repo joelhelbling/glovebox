@@ -84,7 +84,7 @@ user_shell: /usr/bin/zsh
 | `run_as_user` | No | Shell commands run as ubuntu user |
 | `env` | No | Environment variables to set |
 | `suggested_env` | No | Host environment variable names recommended for `passthrough_env` (e.g., API keys) |
-| `persist` | No | Home subdirectories (`~/...` or `/home/dev/...`) to persist on the host under `~/.glovebox/state/` (directories only; no files, `..`, or paths outside home) |
+| `persist` | No | Home subdirectories (`~/...` or `/home/dev/...`) to persist on the host under `~/.glovebox/state/` (directories only—never single files; no `..`, `:`, `,`, paths outside home, or overlapping/nested entries) |
 | `user_shell` | No | Set as default shell |
 
 ### Package Installation

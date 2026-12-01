@@ -682,7 +682,7 @@ func TestIsolateStateRoundTripAndEffective(t *testing.T) {
 		}
 	})
 
-	t.Run("project isolate_state=false overrides global and defaults false when unset", func(t *testing.T) {
+	t.Run("global isolate_state=true forces isolation even when project profile exists with false", func(t *testing.T) {
 		projectDir := t.TempDir()
 		eff, err := EffectiveIsolateState(projectDir)
 		if err != nil {
@@ -707,9 +707,10 @@ func TestIsolateStateRoundTripAndEffective(t *testing.T) {
 			t.Fatal(err)
 		}
 		if !eff {
-			t.Error("expected EffectiveIsolateState to fall back to global profile")
+			t.Error("expected EffectiveIsolateState=true from global profile")
 		}
 
+		// Project profile with isolate_state: false MUST NOT weaken global isolate_state: true
 		pp := NewProfile()
 		pp.IsolateState = false
 		if err := pp.SaveTo(ProjectPath(projectDir)); err != nil {
@@ -719,8 +720,8 @@ func TestIsolateStateRoundTripAndEffective(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if eff {
-			t.Error("expected project profile isolate_state=false to take precedence")
+		if !eff {
+			t.Error("expected global isolate_state=true to force isolation even when project profile sets false")
 		}
 	})
 }
