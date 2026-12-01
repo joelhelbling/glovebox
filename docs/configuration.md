@@ -146,7 +146,7 @@ AI coding assistant mods can declare `persist:` directories (such as `~/.claude`
 
 ### How It Works
 
-- **Shared by default:** Each declared directory is backed by an owner-only (`0700`) host directory under `~/.glovebox/state/<mod-name>/<path>` and bind-mounted into the container at `/home/dev/<path>`. Log in once in any container and every later container is already logged in.
+- **Shared by default:** Each declared directory is backed by a host directory under `~/.glovebox/state/<mod-name>/<path>` (with `~/.glovebox/state` and all parent directories created owner-only at `0700`) and bind-mounted into the container at `/home/dev/<path>`. Log in once in any container and every later container is already logged in.
 - **Per-project isolation:** Set `isolate_state: true` in `.glovebox/profile.yaml` to scope that project's mounts under `~/.glovebox/state/projects/<container-name>/<mod-name>/<path>` instead of the shared directory:
 
   ```yaml
@@ -156,6 +156,7 @@ AI coding assistant mods can declare `persist:` directories (such as `~/.claude`
     - ai/claude-code
   ```
 
+- **Visibility and cleanup:** `glovebox status` lists persisted paths and whether they are `shared` or `isolated`, and warns (alongside `glovebox run`) if an existing container's mounts do not reflect current mod declarations or `isolate_state` changes (recreate with `glovebox run --fresh` or `glovebox reset`). `glovebox clean --all` preserves `~/.glovebox/state/` unless `--include-state` is explicitly passed.
 - **Directories only:** `persist:` entries must be directories inside the container user's home directory (`~/...` or `/home/dev/...`). Single files, `..` traversal, and paths outside home are rejected because agents commonly update credentials via atomic write-then-rename.
 - **Never mounts host agent directories:** Glovebox **never** mounts your host's real `~/.claude`, `~/.codex`, `~/.gemini`, etc. On macOS some agents keep credentials in the Keychain anyway, and those host directories contain settings, hooks, and MCP configurations that host agents execute—mounting them read-write would let sandboxed code execute on the host.
 

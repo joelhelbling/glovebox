@@ -300,6 +300,7 @@ func appleRunArgs(ttyFlag string, cfg RunConfig) []string {
 		"-v", fmt.Sprintf("%s:%s", cfg.HostPath, cfg.WorkspacePath),
 		"-w", cfg.WorkspacePath,
 	)
+	args = appendRunMountArgs(args, cfg.Mounts)
 	// Apple Containers has no --hostname flag; --name implicitly sets hostname.
 
 	if len(cfg.Labels) > 0 {

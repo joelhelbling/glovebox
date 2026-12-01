@@ -128,11 +128,16 @@ func (m *Mod) EffectiveProvides() []string {
 // 2. User global: ~/.glovebox/mods/
 // Embedded mods are checked last (in Load function)
 func modSearchPaths() []string {
+	return modSearchPathsForDir("")
+}
+
+func modSearchPathsForDir(projectDir string) []string {
 	var paths []string
 
 	// Project-local mods
-	cwd, err := os.Getwd()
-	if err == nil {
+	if projectDir != "" {
+		paths = append(paths, filepath.Join(projectDir, ".glovebox", "mods"))
+	} else if cwd, err := os.Getwd(); err == nil {
 		paths = append(paths, filepath.Join(cwd, ".glovebox", "mods"))
 	}
 
@@ -175,10 +180,16 @@ func validateModID(id string) error {
 }
 
 // Load reads a mod by its ID (e.g., "shells/fish"), checking:
-// 1. Project-local: .glovebox/mods/<id>.yaml
+// 1. Project-local: .glovebox/mods/<id>.yaml (relative to current working directory)
 // 2. User global: ~/.glovebox/mods/<id>.yaml
 // 3. Embedded mods (bundled in binary)
 func Load(id string) (*Mod, error) {
+	return LoadInDir("", id)
+}
+
+// LoadInDir reads a mod by its ID, searching projectDir/.glovebox/mods/ (or cwd if
+// projectDir is empty), then ~/.glovebox/mods/, then embedded mods.
+func LoadInDir(projectDir, id string) (*Mod, error) {
 	if err := validateModID(id); err != nil {
 		return nil, err
 	}
@@ -186,7 +197,7 @@ func Load(id string) (*Mod, error) {
 	filename := id + ".yaml"
 
 	// Check local filesystem paths first
-	for _, searchPath := range modSearchPaths() {
+	for _, searchPath := range modSearchPathsForDir(projectDir) {
 		fullPath := filepath.Join(searchPath, filename)
 		m, err := loadFromFile(fullPath)
 		if err == nil {

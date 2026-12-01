@@ -25,10 +25,11 @@ type Mount struct {
 
 // ResolveOptions configures state directory resolution and optional directory creation.
 type ResolveOptions struct {
-	StateRoot     string // Defaults to StateRoot() (~/.glovebox/state) if empty
-	Isolate       bool   // When true, scope state under <StateRoot>/projects/<ContainerName>/
-	ContainerName string // Required when Isolate is true
-	CreateDirs    bool   // When true, create missing host directories with 0700 permissions
+	StateRoot     string      // Defaults to StateRoot() (~/.glovebox/state) if empty
+	Isolate       bool        // When true, scope state under <StateRoot>/projects/<ContainerName>/
+	ContainerName string      // Required when Isolate is true
+	CreateDirs    bool        // When true, create missing host directories
+	LeafPerm      os.FileMode // Permissions for the mounted leaf directory (defaults to 0700; parent dirs are always 0700)
 }
 
 // StateRoot returns the root directory for persisted agent state (~/.glovebox/state).
@@ -153,7 +154,7 @@ func Resolve(mods []*mod.Mod, opts ResolveOptions) ([]Mount, error) {
 	})
 
 	if opts.CreateDirs && len(mounts) > 0 {
-		if err := EnsureDirs(absRoot, mounts); err != nil {
+		if err := EnsureDirsWithMode(absRoot, mounts, opts.LeafPerm); err != nil {
 			return nil, err
 		}
 	}
@@ -164,8 +165,20 @@ func Resolve(mods []*mod.Mod, opts ResolveOptions) ([]Mount, error) {
 // EnsureDirs creates stateRoot and each mount's host directory (plus intermediate
 // subdirectories under stateRoot) with owner-only (0700) permissions.
 func EnsureDirs(stateRoot string, mounts []Mount) error {
+	return EnsureDirsWithMode(stateRoot, mounts, 0700)
+}
+
+// EnsureDirsWithMode creates stateRoot and all intermediate subdirectories under stateRoot
+// with owner-only (0700) permissions, and sets leafPerm (defaulting to 0700) on each
+// mounted leaf directory. Keeping stateRoot and intermediate parents at 0700 ensures no
+// other local host user can traverse into the state tree even when a non-0700 leaf mode
+// is required for container UID mapping (e.g., Apple Containers VirtioFS or non-1000 host UID).
+func EnsureDirsWithMode(stateRoot string, mounts []Mount, leafPerm os.FileMode) error {
 	if len(mounts) == 0 {
 		return nil
+	}
+	if leafPerm == 0 {
+		leafPerm = 0700
 	}
 	absRoot, err := filepath.Abs(stateRoot)
 	if err != nil {
@@ -173,7 +186,7 @@ func EnsureDirs(stateRoot string, mounts []Mount) error {
 	}
 	absRoot = filepath.Clean(absRoot)
 
-	if err := mkdirOwnerOnly(absRoot); err != nil {
+	if err := mkdirWithMode(absRoot, 0700); err != nil {
 		return err
 	}
 
@@ -182,11 +195,17 @@ func EnsureDirs(stateRoot string, mounts []Mount) error {
 		if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 			return fmt.Errorf("refusing to create state directory %q outside %q", m.HostPath, absRoot)
 		}
-		// Create each directory component under absRoot with 0700 permissions so umask cannot widen them.
+		// Create each directory component under absRoot with 0700 permissions, applying
+		// leafPerm only on the final mounted directory so umask cannot widen parent dirs.
+		segs := strings.Split(filepath.ToSlash(rel), "/")
 		cur := absRoot
-		for _, seg := range strings.Split(filepath.ToSlash(rel), "/") {
+		for i, seg := range segs {
 			cur = filepath.Join(cur, seg)
-			if err := mkdirOwnerOnly(cur); err != nil {
+			mode := os.FileMode(0700)
+			if i == len(segs)-1 {
+				mode = leafPerm
+			}
+			if err := mkdirWithMode(cur, mode); err != nil {
 				return err
 			}
 		}
@@ -194,14 +213,39 @@ func EnsureDirs(stateRoot string, mounts []Mount) error {
 	return nil
 }
 
-func mkdirOwnerOnly(dir string) error {
-	if err := os.MkdirAll(dir, 0700); err != nil {
+func mkdirWithMode(dir string, mode os.FileMode) error {
+	if err := os.MkdirAll(dir, mode); err != nil {
 		return fmt.Errorf("creating state directory %s: %w", dir, err)
 	}
-	if err := os.Chmod(dir, 0700); err != nil {
+	if err := os.Chmod(dir, mode); err != nil {
 		return fmt.Errorf("setting permissions on state directory %s: %w", dir, err)
 	}
 	return nil
+}
+
+// DisplayContainerPath formats a container path under /home/dev using ~ for human output
+// (e.g., "/home/dev/.claude" -> "~/.claude").
+func DisplayContainerPath(containerPath string) string {
+	if strings.HasPrefix(containerPath, containerHomeDir+"/") {
+		return "~" + strings.TrimPrefix(containerPath, containerHomeDir)
+	}
+	return containerPath
+}
+
+// BannerEntries returns human-readable entries (e.g. "~/.claude (shared)") for the run banner.
+func BannerEntries(mounts []Mount) []string {
+	if len(mounts) == 0 {
+		return nil
+	}
+	out := make([]string, len(mounts))
+	for i, m := range mounts {
+		mode := "shared"
+		if m.Isolated {
+			mode = "isolated"
+		}
+		out[i] = fmt.Sprintf("%s (%s)", DisplayContainerPath(m.ContainerPath), mode)
+	}
+	return out
 }
 
 // FormatMountLabel formats mounts into a deterministic, comma-separated label value
@@ -220,4 +264,95 @@ func FormatMountLabel(mounts []Mount) string {
 	}
 	sort.Strings(entries)
 	return strings.Join(entries, ",")
+}
+
+// MountDrift captures differences between a project's desired persisted state mounts and
+// the mounts recorded on an existing container's glovebox.persist_mounts label.
+type MountDrift struct {
+	Added   []string // Desired persist paths missing from the container
+	Removed []string // Stamped persist paths no longer declared by any mod
+	Changed []string // Persist paths whose isolation mode changed (e.g. "~/.claude (shared -> isolated)")
+}
+
+// HasDrift reports whether any persisted state mount drift was detected.
+func (d MountDrift) HasDrift() bool {
+	return len(d.Added) > 0 || len(d.Removed) > 0 || len(d.Changed) > 0
+}
+
+// FormatSummary formats mount drift in the same style as env drift (paths/modes only).
+func (d MountDrift) FormatSummary() string {
+	var parts []string
+	if len(d.Added) > 0 {
+		parts = append(parts, fmt.Sprintf("added: %s", strings.Join(d.Added, ", ")))
+	}
+	if len(d.Removed) > 0 {
+		parts = append(parts, fmt.Sprintf("removed: %s", strings.Join(d.Removed, ", ")))
+	}
+	if len(d.Changed) > 0 {
+		parts = append(parts, fmt.Sprintf("changed: %s", strings.Join(d.Changed, ", ")))
+	}
+	return strings.Join(parts, "; ")
+}
+
+// DiffMounts compares desired state mounts against the container's stamped label value.
+// For legacy containers without the label (hasLabel == false), any desired mount is
+// reported as added, while zero desired mounts report no drift.
+func DiffMounts(desired []Mount, stampedLabel string, hasLabel bool) MountDrift {
+	var d MountDrift
+
+	desiredMap := make(map[string]string, len(desired))
+	desiredPaths := make([]string, 0, len(desired))
+	for _, m := range desired {
+		mode := "shared"
+		if m.Isolated {
+			mode = "isolated"
+		}
+		if _, seen := desiredMap[m.ContainerPath]; !seen {
+			desiredPaths = append(desiredPaths, m.ContainerPath)
+		}
+		desiredMap[m.ContainerPath] = mode
+	}
+	sort.Strings(desiredPaths)
+
+	if !hasLabel {
+		for _, p := range desiredPaths {
+			d.Added = append(d.Added, DisplayContainerPath(p))
+		}
+		return d
+	}
+
+	stampedMap := make(map[string]string)
+	var stampedPaths []string
+	for _, raw := range strings.Split(stampedLabel, ",") {
+		entry := strings.TrimSpace(raw)
+		if entry == "" {
+			continue
+		}
+		mode, cPath, ok := strings.Cut(entry, ":")
+		if !ok || cPath == "" {
+			continue
+		}
+		if _, seen := stampedMap[cPath]; !seen {
+			stampedPaths = append(stampedPaths, cPath)
+		}
+		stampedMap[cPath] = mode
+	}
+	sort.Strings(stampedPaths)
+
+	for _, p := range desiredPaths {
+		wantMode := desiredMap[p]
+		gotMode, ok := stampedMap[p]
+		if !ok {
+			d.Added = append(d.Added, DisplayContainerPath(p))
+		} else if gotMode != wantMode {
+			d.Changed = append(d.Changed, fmt.Sprintf("%s (%s -> %s)", DisplayContainerPath(p), gotMode, wantMode))
+		}
+	}
+	for _, p := range stampedPaths {
+		if _, stillDesired := desiredMap[p]; !stillDesired {
+			d.Removed = append(d.Removed, DisplayContainerPath(p))
+		}
+	}
+
+	return d
 }

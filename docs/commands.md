@@ -222,7 +222,8 @@ Shows the current state of your Glovebox environment:
 
 - Profile locations and contents
 - Image status (built, needs rebuild)
-- Container status (exists, running)
+- Container status (exists, running, image/env/state drift)
+- Persisted agent state paths and isolation mode (`shared` or `isolated`)
 - Mods in use
 
 ### `glovebox list`
@@ -267,15 +268,20 @@ Shows changes in the container's filesystem compared to the original image. Usef
 
 ### `glovebox clean`
 
-Removes the project container for the current directory. The image is preserved, so any committed changes remain.
+Removes the project container for the current directory. The image and persisted agent state are preserved, so committed changes and agent logins remain.
 
 ### `glovebox clean --image`
 
-Removes both the project container and image. Any user-committed changes to the image will be lost. The base image is preserved.
+Removes both the project container and image. Any user-committed changes to the image will be lost. The base image and persisted agent state are preserved.
 
 ### `glovebox clean --all`
 
-Removes all Glovebox containers and images, including the base image. Requires confirmation. Use this for a complete reset.
+Removes all Glovebox containers and images, including the base image. Requires confirmation. Persisted agent state under `~/.glovebox/state/` is **preserved** unless you also pass `--include-state`.
+
+### `glovebox clean --include-state`
+
+- With `--all` (`glovebox clean --all --include-state`): also removes `~/.glovebox/state/` (all shared and per-project agent logins).
+- Without `--all` (`glovebox clean --include-state`): also removes this project's isolated state directory (`~/.glovebox/state/projects/<container-name>`) if present, leaving shared state untouched.
 
 ## Mod Commands
 

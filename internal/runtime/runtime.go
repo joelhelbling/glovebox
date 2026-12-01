@@ -166,6 +166,11 @@ const PassthroughEnvLabel = "glovebox.passthrough_env"
 // intentional one-off overrides from permanent drift warnings.
 const CLIEnvLabel = "glovebox.cli_env"
 
+// PersistMountsLabel stores the comma-separated sorted list of persisted state mounts
+// ("shared:/home/dev/.claude" or "isolated:/home/dev/.claude") stamped at container
+// creation time so drift detection can warn when mods' persist declarations change.
+const PersistMountsLabel = "glovebox.persist_mounts"
+
 // Runtime abstracts a container runtime.
 type Runtime interface {
 	// ID returns the canonical lowercase runtime identifier (e.g., "docker", "apple").
@@ -249,12 +254,19 @@ type ContainerState struct {
 	Labels      map[string]string
 }
 
+// VolumeMount describes an additional host-to-container directory bind mount.
+type VolumeMount struct {
+	HostPath      string
+	ContainerPath string
+}
+
 // RunConfig holds the parameters for creating and running a new container.
 type RunConfig struct {
 	ContainerName  string
 	ImageName      string
 	HostPath       string
 	WorkspacePath  string
+	Mounts         []VolumeMount     // Additional directory bind mounts (e.g., persisted agent state)
 	Env            map[string]string // Pre-resolved key=value pairs (env files / -e); passed via --env-file pipe
 	PassthroughEnv []string          // Host variable names inherited verbatim via name-only `-e NAME`
 	PublicEnv      map[string]string // Non-secret Glovebox-internal vars (e.g. MISE_TRUSTED_CONFIG_PATHS); passed via `-e KEY=VALUE`
@@ -388,6 +400,30 @@ func formatEnvFile(env map[string]string, opts envFileOptions) ([]byte, error) {
 		buf.WriteByte('\n')
 	}
 	return buf.Bytes(), nil
+}
+
+// appendRunMountArgs appends deterministic `-v <host>:<container>` flags for extra directory mounts.
+func appendRunMountArgs(args []string, mounts []VolumeMount) []string {
+	if len(mounts) == 0 {
+		return args
+	}
+	sorted := make([]VolumeMount, 0, len(mounts))
+	for _, m := range mounts {
+		if m.HostPath == "" || m.ContainerPath == "" {
+			continue
+		}
+		sorted = append(sorted, m)
+	}
+	sort.Slice(sorted, func(i, j int) bool {
+		if sorted[i].ContainerPath != sorted[j].ContainerPath {
+			return sorted[i].ContainerPath < sorted[j].ContainerPath
+		}
+		return sorted[i].HostPath < sorted[j].HostPath
+	})
+	for _, m := range sorted {
+		args = append(args, "-v", fmt.Sprintf("%s:%s", m.HostPath, m.ContainerPath))
+	}
+	return args
 }
 
 // appendRunEnvArgs appends container environment flags in deterministic order:

@@ -13,6 +13,7 @@ import (
 	"github.com/joelhelbling/glovebox/internal/envfile"
 	"github.com/joelhelbling/glovebox/internal/profile"
 	"github.com/joelhelbling/glovebox/internal/runtime"
+	agentstate "github.com/joelhelbling/glovebox/internal/state"
 	"github.com/joelhelbling/glovebox/internal/ui"
 	"github.com/spf13/cobra"
 )
@@ -242,6 +243,13 @@ func runRun(cmd *cobra.Command, args []string) error {
 	// Ephemeral mode (--rm): distinct container name, never touches persistent container
 	if runRM {
 		containerName := docker.EphemeralContainerName(absPath, os.Getpid())
+		stateMounts, err := resolveProjectStateMounts(absPath, true)
+		if err != nil {
+			if cmd != nil {
+				cmd.SilenceUsage = true
+			}
+			return err
+		}
 
 		banner := ui.NewBanner()
 		chatterBlock(banner.Render(ui.BannerInfo{
@@ -252,6 +260,7 @@ func runRun(cmd *cobra.Command, args []string) error {
 			Container:       containerName,
 			ContainerStatus: "ephemeral",
 			PassthroughEnv:  envRes.BannerEntries(),
+			StateMounts:     agentstate.BannerEntries(stateMounts),
 		}))
 
 		printProfileDriftWarnings(absPath)
@@ -259,7 +268,7 @@ func runRun(cmd *cobra.Command, args []string) error {
 
 		// Ephemeral containers are removed by the runtime, so there is no container left to
 		// summarize afterwards - just mirror the command's exit status.
-		return reportCommandStatus(rt.RunInteractive(buildRunConfig(containerName, imageName, absPath, workspacePath, true, command, envRes)), nil)
+		return reportCommandStatus(rt.RunInteractive(buildRunConfig(containerName, imageName, absPath, workspacePath, true, command, envRes, stateMounts)), nil)
 	}
 
 	// Persistent mode
@@ -323,10 +332,18 @@ func runRun(cmd *cobra.Command, args []string) error {
 		containerStatus = "new"
 	}
 
-	// Show injected env vars (name and source only) in banner when creating a new container
+	// Show injected env vars (name and source only) and persisted state mounts in banner when creating a new container
 	var bannerEnv []string
+	var stateMounts []agentstate.Mount
 	if !state.Exists {
 		bannerEnv = envRes.BannerEntries()
+		stateMounts, err = resolveProjectStateMounts(absPath, true)
+		if err != nil {
+			if cmd != nil {
+				cmd.SilenceUsage = true
+			}
+			return err
+		}
 	}
 
 	// Display the banner
@@ -339,6 +356,7 @@ func runRun(cmd *cobra.Command, args []string) error {
 		Container:       containerName,
 		ContainerStatus: containerStatus,
 		PassthroughEnv:  bannerEnv,
+		StateMounts:     agentstate.BannerEntries(stateMounts),
 	}))
 
 	// Print non-blocking profile drift and env-file safety warnings
@@ -361,11 +379,17 @@ func runRun(cmd *cobra.Command, args []string) error {
 				cDrift.FormatEnvSummary(),
 			)))
 		}
+		if cDrift.HasStateDrift() {
+			chatterBlock(prompt.RenderWarning(fmt.Sprintf(
+				`Container persisted state mounts are out of date (%s). Run "glovebox run --fresh" or "glovebox reset" to recreate it.`,
+				cDrift.FormatStateSummary(),
+			)))
+		}
 	}
 
 	// One-shot command mode: run the command in the container instead of attaching a shell.
 	if len(command) > 0 {
-		return runCommandInContainer(containerName, imageName, absPath, workspacePath, state, command, envRes)
+		return runCommandInContainer(containerName, imageName, absPath, workspacePath, state, command, envRes, stateMounts)
 	}
 
 	if state.Running {
@@ -381,7 +405,7 @@ func runRun(cmd *cobra.Command, args []string) error {
 		}
 	} else {
 		// Create new persistent container
-		if err := createAndStartContainerWithEnv(containerName, imageName, absPath, workspacePath, false, envRes); err != nil {
+		if err := createAndStartContainerWithEnv(containerName, imageName, absPath, workspacePath, false, envRes, stateMounts); err != nil {
 			return err
 		}
 	}
@@ -512,11 +536,11 @@ func splitRunArgs(args []string, argsLenAtDash int) (string, []string, error) {
 // runCommandInContainer runs a one-shot command in the project's container instead of opening an
 // interactive session, then shows the same change summary an interactive session would and exits
 // with the command's status.
-func runCommandInContainer(containerName, imageName, absPath, workspacePath string, state *runtime.ContainerState, command []string, envRes *envfile.Resolution) error {
+func runCommandInContainer(containerName, imageName, absPath, workspacePath string, state *runtime.ContainerState, command []string, envRes *envfile.Resolution, stateMounts []agentstate.Mount) error {
 	runner, canExec := runtime.AsCommandRunner(rt)
 
 	if !state.Exists {
-		cfg := buildRunConfig(containerName, imageName, absPath, workspacePath, false, command, envRes)
+		cfg := buildRunConfig(containerName, imageName, absPath, workspacePath, false, command, envRes, stateMounts)
 
 		// Create the container without running anything, so it keeps the image's default shell as
 		// its init process: the command runs the same way it would in an existing container, and a
@@ -594,18 +618,18 @@ func startContainer(name, hostPath, workspacePath string) error {
 	return rt.StartInteractive(name)
 }
 
-// createAndStartContainerWithEnv creates a new container with resolved env vars
-// and stamps the glovebox.passthrough_env label with all injected variable names.
-func createAndStartContainerWithEnv(name, imageName, hostPath, workspacePath string, remove bool, envRes *envfile.Resolution) error {
-	return rt.RunInteractive(buildRunConfig(name, imageName, hostPath, workspacePath, remove, nil, envRes))
+// createAndStartContainerWithEnv creates a new container with resolved env vars and
+// persisted state mounts, stamping metadata labels for drift detection.
+func createAndStartContainerWithEnv(name, imageName, hostPath, workspacePath string, remove bool, envRes *envfile.Resolution, stateMounts []agentstate.Mount) error {
+	return rt.RunInteractive(buildRunConfig(name, imageName, hostPath, workspacePath, remove, nil, envRes, stateMounts))
 }
 
 // buildRunConfig assembles the runtime configuration for a project container, applying
-// resolved env vars (from -e, project/global env files, and passthrough_env) and stamping
-// the glovebox.passthrough_env label with all injected variable names (by name only).
+// resolved env vars (from -e, project/global env files, and passthrough_env), persisted
+// state directory mounts, and metadata labels (names/paths only, never values).
 // When command is non-empty it is the argv to run inside the container instead of the
 // image's default interactive shell.
-func buildRunConfig(name, imageName, hostPath, workspacePath string, remove bool, command []string, envRes *envfile.Resolution) runtime.RunConfig {
+func buildRunConfig(name, imageName, hostPath, workspacePath string, remove bool, command []string, envRes *envfile.Resolution, stateMounts []agentstate.Mount) runtime.RunConfig {
 	env := make(map[string]string)
 	var passthroughEnv []string
 	var injectedKeys []string
@@ -633,8 +657,17 @@ func buildRunConfig(name, imageName, hostPath, workspacePath string, remove bool
 		"MISE_TRUSTED_CONFIG_PATHS": fmt.Sprintf("%s:%s/**", workspacePath, workspacePath),
 	}
 
+	var mounts []runtime.VolumeMount
+	for _, sm := range stateMounts {
+		mounts = append(mounts, runtime.VolumeMount{
+			HostPath:      sm.HostPath,
+			ContainerPath: sm.ContainerPath,
+		})
+	}
+
 	labels := map[string]string{
 		runtime.PassthroughEnvLabel: strings.Join(injectedKeys, ","),
+		runtime.PersistMountsLabel:  agentstate.FormatMountLabel(stateMounts),
 	}
 	if len(cliKeys) > 0 {
 		labels[runtime.CLIEnvLabel] = strings.Join(cliKeys, ",")
@@ -645,6 +678,7 @@ func buildRunConfig(name, imageName, hostPath, workspacePath string, remove bool
 		ImageName:      imageName,
 		HostPath:       hostPath,
 		WorkspacePath:  workspacePath,
+		Mounts:         mounts,
 		Env:            env,
 		PassthroughEnv: passthroughEnv,
 		PublicEnv:      publicEnv,
