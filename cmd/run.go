@@ -78,6 +78,36 @@ func chatterPlainf(format string, args ...any) {
 	fmt.Printf(format, args...)
 }
 
+// chatterln prints a whole yellow line. It exists only to preserve shape: color.Println writes the
+// ANSI reset *before* the newline it appends, color.Printf writes it after, so a call site that was
+// Println-shaped before these helpers existed stays byte-for-byte what it was. Use it for whole
+// messages; use chatterf when the format string carries its own newline or trailing blank line.
+func chatterln(a ...any) {
+	if chatterToStderr {
+		fmt.Fprintln(os.Stderr, a...)
+		return
+	}
+	colorYellow.Println(a...)
+}
+
+// chatterGreenln is chatterln for the green success variant of chatterGreenf.
+func chatterGreenln(a ...any) {
+	if chatterToStderr {
+		fmt.Fprintln(os.Stderr, a...)
+		return
+	}
+	colorGreen.Println(a...)
+}
+
+// chatterPlainln is chatterln without the colour: the shape a plain fmt.Println call site had.
+func chatterPlainln(a ...any) {
+	if chatterToStderr {
+		fmt.Fprintln(os.Stderr, a...)
+		return
+	}
+	fmt.Println(a...)
+}
+
 // chatterWriter is the stream glovebox's own output belongs on, for the case where that output is
 // produced by handing a stream to something else (build's `diff` subprocess).
 func chatterWriter() *os.File {
@@ -216,18 +246,27 @@ func runRun(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("not a directory: %s", absPath)
 	}
 
-	// Determine which image to use (and fetch its current digest in one inspect call)
-	imageName, imageDigest, err := determineImage(absPath)
+	// Resolve the container environment first, and check the values before anything is disturbed:
+	// --fresh is about to delete a container and a missing image is about to be built, and a value
+	// the runtime cannot deliver should fail before either happens, not after.
+	envRes, err := resolveRunEnv(absPath, cliOverrides)
 	if err != nil {
-		if (errors.Is(err, ErrAborted) || errors.Is(err, errStdinOwnedByCommand)) && cmd != nil {
+		if cmd != nil {
+			cmd.SilenceUsage = true
+		}
+		return err
+	}
+	if err := validateEnvFileValues(envRes); err != nil {
+		if cmd != nil {
 			cmd.SilenceUsage = true
 		}
 		return err
 	}
 
-	envRes, err := resolveRunEnv(absPath, cliOverrides)
+	// Determine which image to use (and fetch its current digest in one inspect call)
+	imageName, imageDigest, err := determineImage(absPath)
 	if err != nil {
-		if cmd != nil {
+		if (errors.Is(err, ErrAborted) || errors.Is(err, errStdinOwnedByCommand)) && cmd != nil {
 			cmd.SilenceUsage = true
 		}
 		return err
@@ -450,6 +489,37 @@ func resolveRunEnv(absPath string, cliOverrides []envfile.Entry) (*envfile.Resol
 	})
 }
 
+// envFileValues returns the resolved values that are destined for the runtime's --env-file pipe:
+// every variable except the host passthrough ones, which are handed to the runtime name-only so
+// their unmodified host values (possibly multi-line, non-UTF-8 or oversized) are inherited by the
+// container instead of rewritten by glovebox. buildRunConfig builds RunConfig.Env with this same
+// helper, so what gets validated up front is exactly what gets delivered.
+func envFileValues(envRes *envfile.Resolution) map[string]string {
+	values := map[string]string{}
+	if envRes == nil {
+		return values
+	}
+	for _, v := range envRes.Vars {
+		if v.Source == envfile.SourceHost {
+			continue
+		}
+		values[v.Name] = v.Value
+	}
+	return values
+}
+
+// validateEnvFileValues asks the runtime, before glovebox touches a container, whether the values
+// it is about to deliver can travel through its --env-file mechanism at all. The error is returned
+// unchanged: it names variables only, never values. Runtimes that do not report the rules (a test
+// double, for instance) are skipped, exactly as the optional CommandRunner capability is.
+func validateEnvFileValues(envRes *envfile.Resolution) error {
+	validator, canValidate := runtime.AsEnvValidator(rt)
+	if !canValidate {
+		return nil
+	}
+	return validator.ValidateEnvValues(envFileValues(envRes))
+}
+
 func uniqueOverrideNames(overrides []envfile.Entry) []string {
 	seen := make(map[string]bool, len(overrides))
 	names := make([]string, 0, len(overrides))
@@ -502,7 +572,7 @@ func confirmFreshDiscard(containerName, workspacePath string) error {
 			return nil
 		}
 
-		chatterf("⚠ Container has uncommitted changes:\n")
+		chatterln("⚠ Container has uncommitted changes:")
 		for _, item := range summary {
 			chatterBlock(fmt.Sprintf("  - %s\n", item))
 		}
@@ -651,7 +721,10 @@ func createAndStartContainerWithEnv(name, imageName, hostPath, workspacePath str
 // When command is non-empty it is the argv to run inside the container instead of the
 // image's default interactive shell.
 func buildRunConfig(name, imageName, hostPath, workspacePath string, remove bool, command []string, envRes *envfile.Resolution, stateMounts []agentstate.Mount) runtime.RunConfig {
-	env := make(map[string]string)
+	// Env-file and -e values travel via the --env-file pipe so values stay off argv, off disk, and
+	// out of the host container CLI process environment. envFileValues is the same map the up-front
+	// validation checks, so what is validated and what is delivered cannot diverge.
+	env := envFileValues(envRes)
 	var passthroughEnv []string
 	var injectedKeys []string
 	var cliKeys []string
@@ -662,10 +735,6 @@ func buildRunConfig(name, imageName, hostPath, workspacePath string, remove bool
 				// environment, so pass name-only `-e NAME` to inherit byte-for-byte
 				// (preserving multi-line, non-UTF-8, and large host values).
 				passthroughEnv = append(passthroughEnv, v.Name)
-			} else {
-				// Env-file and -e values travel via --env-file pipe so values stay off
-				// argv, off disk, and out of the host container CLI process environment.
-				env[v.Name] = v.Value
 			}
 		}
 		injectedKeys = envRes.Keys()
@@ -1151,7 +1220,7 @@ func determineImage(dir string) (string, string, error) {
 		return "", "", err
 	}
 
-	chatterf("Base image glovebox:base not found. Building...\n")
+	chatterln("Base image glovebox:base not found. Building...")
 	if err := buildBaseImage(); err != nil {
 		return "", "", fmt.Errorf("building base image: %w", err)
 	}
@@ -1172,9 +1241,10 @@ func ensureGlobalProfileHandoff() error {
 		return nil
 	}
 
-	// A one-shot command owns stdin, so there is nothing to prompt with: a prompt would eat the
-	// command's input. Tell the user to set up a base profile instead.
-	if promptBlockedByCommand() {
+	// Command mode never gets the wizard, terminal stdin or not: in a `glovebox run -- cmd > file`
+	// the menu would be printed into the caller's redirect and the answer collected from a stdin the
+	// user is not looking at. Tell the user to set up a base profile instead.
+	if chatterToStderr {
 		return fmt.Errorf("no glovebox base profile found; run 'glovebox init --base' first: %w", errStdinOwnedByCommand)
 	}
 

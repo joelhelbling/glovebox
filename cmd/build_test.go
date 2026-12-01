@@ -921,3 +921,61 @@ func TestBuildConfirmationsInCommandMode(t *testing.T) {
 		})
 	})
 }
+
+// TestBuildChatterColourShapes pins the ANSI shape of the build chatter call sites that were whole-line
+// Println calls before the chatter helpers existed: fatih/color writes the colour reset before the
+// newline it appends for Println and after it for Printf. The bytes come from the real build path with
+// colour forced, so a site drifting to the other shape fails.
+func TestBuildChatterColourShapes(t *testing.T) {
+	// A profile whose recorded Dockerfile digest no longer matches the file on disk is what makes
+	// buildImage ask, and answering [k] prints the whole-line green confirmation.
+	t.Run("whole-line green confirmation closes the colour before the newline", func(t *testing.T) {
+		resetBuildGlobals(t)
+		resetRunGlobals(t) // saves and restores chatterToStderr and promptReader too
+
+		gp, origDF := setupBaseProfileForBuildTest(t)
+		gp.UpdateBuildInfo(digest.Calculate(origDF))
+		gp.Build.ImageName = "glovebox:base"
+		if err := gp.Save(); err != nil {
+			t.Fatal(err)
+		}
+		edited := origDF + "\n# hand edit\n"
+		if err := os.WriteFile(gp.DockerfilePath(), []byte(edited), 0644); err != nil {
+			t.Fatal(err)
+		}
+
+		// The image digest matches what the profile recorded, so the commit-overwrite prompt is
+		// skipped and the modified-Dockerfile prompt is reached.
+		rt = &stubRuntime{
+			id:           "docker",
+			name:         "Docker",
+			caps:         runtime.Capabilities{SupportsCommit: true},
+			imageDigests: map[string]string{"glovebox:base": "sha256:built-v1"},
+		}
+		promptReader = strings.NewReader("k\n")
+		forceColourForTest(t)
+
+		stdout, stderr, err := captureRunStreams(t, func() error {
+			return buildImage(gp, gp.DockerfilePath(), "glovebox:base", origDF, "")
+		})
+		if err != nil {
+			t.Fatalf("buildImage: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
+		}
+
+		// chatterGreenln -> colorGreen.Println: colour, text, reset, then the newline.
+		const want = "\x1b[32m✓ Keeping current Dockerfile and updating digest\x1b[0m\n"
+		if !strings.Contains(stdout, want) {
+			t.Errorf("stdout does not contain %q (reset before the newline), got:\n%q", want, stdout)
+		}
+		const wrong = "\x1b[32m✓ Keeping current Dockerfile and updating digest\n\x1b[0m"
+		if strings.Contains(stdout, wrong) {
+			t.Error("this site has gone back to a Printf-shaped chatter call; the reset must close the line")
+		}
+
+		// The build success line next to it was Printf-shaped all along and stays that way.
+		const wantPrintf = "\x1b[32m\n✓ Image glovebox:base built successfully\n\x1b[0m"
+		if !strings.Contains(stdout, wantPrintf) {
+			t.Errorf("stdout does not contain %q (reset after the newline), got:\n%q", wantPrintf, stdout)
+		}
+	})
+}

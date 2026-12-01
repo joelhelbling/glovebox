@@ -142,7 +142,7 @@ func buildProjectImage(p *profile.Profile) error {
 		if baseDigest != "" {
 			recordedBase := p.GetBaseDigest(rt.ID())
 			if recordedBase != "" && recordedBase != baseDigest {
-				chatterf("⚠ Base image has changed since last build\n")
+				chatterln("⚠ Base image has changed since last build")
 				chatterPlainf("Project image will be rebuilt with new base.\n")
 				chatterPlainf("\n")
 			}
@@ -184,13 +184,13 @@ func buildImage(p *profile.Profile, dockerfilePath, imageName, newContent, baseD
 			} else if err == nil && currentDigest != "" && currentDigest != recordedDigest {
 				if rt.Capabilities().SupportsCommit {
 					chatterf("⚠ Image %s has been modified since the last 'glovebox build' (e.g., via 'glovebox commit').\n", imageName)
-					chatterf("  Rebuilding from the Dockerfile will overwrite those committed changes.\n")
+					chatterln("  Rebuilding from the Dockerfile will overwrite those committed changes.")
 					chatterPlainf("\nTo preserve your changes permanently across rebuilds:\n")
 					printCustomModGuidance()
 					chatterPlainf("\n")
 				} else {
 					chatterf("⚠ Image %s has changed since the last 'glovebox build'.\n", imageName)
-					chatterf("  Rebuilding from the Dockerfile will replace the current image.\n")
+					chatterln("  Rebuilding from the Dockerfile will replace the current image.")
 					chatterPlainf("\n")
 				}
 
@@ -254,7 +254,7 @@ func buildImage(p *profile.Profile, dockerfilePath, imageName, newContent, baseD
 			case "keep":
 				needWrite = false
 				effectiveDigest = existingDigest
-				chatterGreenf("✓ Keeping current Dockerfile and updating digest\n")
+				chatterGreenln("✓ Keeping current Dockerfile and updating digest")
 			case "regenerate":
 				// Fall through to regenerate
 			}

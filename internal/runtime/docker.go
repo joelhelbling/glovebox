@@ -11,8 +11,11 @@ import (
 	"sync"
 )
 
-// Compile-time check that DockerRuntime implements Runtime.
-var _ Runtime = (*DockerRuntime)(nil)
+// Compile-time checks that DockerRuntime implements Runtime and the optional EnvValidator.
+var (
+	_ Runtime      = (*DockerRuntime)(nil)
+	_ EnvValidator = (*DockerRuntime)(nil)
+)
 
 // DockerRuntime implements Runtime using the Docker CLI.
 type DockerRuntime struct {
@@ -363,6 +366,15 @@ func (d *DockerRuntime) stopQuickly(name string) error {
 		return fmt.Errorf("stopping container %s: %w", name, err)
 	}
 	return nil
+}
+
+// ValidateEnvValues reports the first value in env that `docker run --env-file` could not carry,
+// naming variables only. It runs the same rules RunInteractive's formatEnvFile call enforces, so
+// a caller can learn about an undeliverable value before it has removed or recreated a container.
+// Docker's --env-file reader is a plain line scanner, so Unicode newlines beyond \r and \n are
+// accepted here and rejected only by AppleRuntime.
+func (d *DockerRuntime) ValidateEnvValues(env map[string]string) error {
+	return validateEnvFile(env, envFileOptions{})
 }
 
 func (d *DockerRuntime) RunInteractive(cfg RunConfig) error {

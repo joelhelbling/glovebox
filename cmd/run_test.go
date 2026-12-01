@@ -8,8 +8,10 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"sort"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/fatih/color"
 
@@ -2513,6 +2515,376 @@ func TestRunEnvFilesAndCLIOverrides(t *testing.T) {
 			if strings.Contains(allOutputs, s) {
 				t.Errorf("command output leaked secret %q!\n%s", s, allOutputs)
 			}
+		}
+	})
+}
+
+// forceColourForTest forces fatih/color to emit its ANSI codes even though the captured stdout is a
+// pipe, and puts the original setting back.
+func forceColourForTest(t *testing.T) {
+	t.Helper()
+	origNoColor := color.NoColor
+	color.NoColor = false
+	t.Cleanup(func() { color.NoColor = origNoColor })
+}
+
+// TestChatterColourShapes pins the ANSI shape of the chatter call sites that were whole-line Println
+// calls before the chatter helpers existed: fatih/color writes the colour reset *before* the newline
+// it appends for Println and *after* it for Printf, so rewriting such a site as chatterf changes the
+// bytes a colour terminal receives. The bytes are captured from the real CLI with colour forced, so a
+// site drifting back to the Printf shape fails.
+func TestChatterColourShapes(t *testing.T) {
+	// The interactive --fresh discard prompt is the shortest real-CLI path that prints both shapes
+	// from the same function: a whole-line warning and a formatted warning.
+	declinedFreshPrompt := func(t *testing.T, tweak func(*commandStubRuntime)) string {
+		t.Helper()
+		resetRunGlobals(t)
+		dir := setupProjectDirForRunTest(t)
+		stub := newCommandStubForRunTest(dir, &runtime.ContainerState{Exists: true, ImageDigest: "sha256:base"})
+		if tweak != nil {
+			tweak(stub)
+		}
+		rt = stub
+		promptReader = strings.NewReader("n\n")
+		forceColourForTest(t)
+
+		stdout, stderr, err := captureRunStreams(t, func() error {
+			return executeRunArgs(t, dir, "--fresh")
+		})
+		if !errors.Is(err, ErrAborted) {
+			t.Fatalf("expected the declined prompt to abort, got %v\nstdout: %q\nstderr:\n%s", err, stdout, stderr)
+		}
+		return stdout
+	}
+
+	t.Run("whole-line yellow chatter closes the colour before the newline", func(t *testing.T) {
+		stdout := declinedFreshPrompt(t, nil)
+
+		// chatterln -> colorYellow.Println: colour, text, reset, then the newline.
+		const want = "\x1b[33m⚠ Container has uncommitted changes:\x1b[0m\n"
+		if !strings.Contains(stdout, want) {
+			t.Errorf("stdout does not contain %q (reset before the newline), got:\n%q", want, stdout)
+		}
+		// The shape chatterf produces, which this site must not fall back to.
+		const wrong = "\x1b[33m⚠ Container has uncommitted changes:\n\x1b[0m"
+		if strings.Contains(stdout, wrong) {
+			t.Error("this site has gone back to a Printf-shaped chatter call; the reset must close the line")
+		}
+	})
+
+	t.Run("formatted yellow chatter keeps the reset after the newline", func(t *testing.T) {
+		stdout := declinedFreshPrompt(t, func(s *commandStubRuntime) {
+			s.diffErr = errors.New("diff exploded")
+		})
+
+		const want = "\x1b[33mWarning: could not check container for uncommitted changes: diff exploded\n\x1b[0m"
+		if !strings.Contains(stdout, want) {
+			t.Errorf("stdout does not contain %q (reset after the newline), got:\n%q", want, stdout)
+		}
+		const wrong = "\x1b[33mWarning: could not check container for uncommitted changes: diff exploded\x1b[0m\n"
+		if strings.Contains(stdout, wrong) {
+			t.Error("a genuinely Printf-shaped site has been switched to the Println shape")
+		}
+	})
+}
+
+// countingPromptReader records how many bytes an interactive prompt read from it, so a test can
+// prove that glovebox read nothing at all.
+type countingPromptReader struct {
+	r    io.Reader
+	read int
+}
+
+func (c *countingPromptReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.read += n
+	return n, err
+}
+
+// TestRunFirstRunWizardNeverRunsInCommandMode pins that the first-run base-profile wizard is never
+// offered while a `--` command owns the session, whatever stdin looks like: the menu would be printed
+// into whatever the caller redirected and the answer collected from an invisible menu. An interactive
+// run still offers it.
+func TestRunFirstRunWizardNeverRunsInCommandMode(t *testing.T) {
+	emptyHomeProjectDir := func(t *testing.T) string {
+		t.Helper()
+		t.Setenv("HOME", t.TempDir()) // no ~/.glovebox/profile.yaml
+		dir := filepath.Join(t.TempDir(), "demo-proj")
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		return dir
+	}
+
+	wizardTexts := []string{
+		"No glovebox base profile found",
+		"[Y/n]",
+		"Select your base operating system",
+	}
+
+	t.Run("command mode refuses even with a yes waiting on the reader", func(t *testing.T) {
+		resetRunGlobals(t)
+		captureExitCode(t)
+		dir := emptyHomeProjectDir(t)
+
+		// Make stdin terminal-shaped, so the old rule ("refuse only when stdin is not a terminal")
+		// would have offered the wizard here. A pty master is a terminal fd; nothing is ever read from
+		// it. If the machine has no pty, the rule is still checked, just with whatever stdin is.
+		if pty, err := os.OpenFile("/dev/ptmx", os.O_RDWR, 0); err == nil {
+			origStdin := os.Stdin
+			os.Stdin = pty
+			t.Cleanup(func() {
+				os.Stdin = origStdin
+				_ = pty.Close()
+			})
+			if !runtime.StdinIsTerminal() {
+				t.Fatalf("the pty did not make stdin look like a terminal, so this case is not exercised")
+			}
+		} else {
+			t.Logf("no pty available (%v): stdin stays whatever the test harness gave us", err)
+		}
+
+		stub := newCommandStubForRunTest(dir, &runtime.ContainerState{Exists: false})
+		stub.imageDigests = map[string]string{} // no base image either, so the handoff is reached
+		rt = stub
+
+		// A promptReader that would happily answer the wizard, and that a regression would reach for.
+		reader := &countingPromptReader{r: strings.NewReader("y\n1\n")}
+		promptReader = reader
+
+		stdout, stderr, runErr := captureRunStreams(t, func() error {
+			return executeRunArgs(t, dir, "--", "true")
+		})
+
+		if !errors.Is(runErr, errStdinOwnedByCommand) {
+			t.Fatalf("error = %v, want the stdin-owned-by-command refusal\nstdout: %q\nstderr:\n%s", runErr, stdout, stderr)
+		}
+		if !strings.Contains(runErr.Error(), "glovebox init --base") {
+			t.Errorf("error = %v, want the init --base guidance", runErr)
+		}
+		for _, text := range wizardTexts {
+			if strings.Contains(stdout, text) || strings.Contains(stderr, text) {
+				t.Errorf("the wizard must never be offered in command mode (%q), stdout: %q\nstderr:\n%s", text, stdout, stderr)
+			}
+		}
+		if stdout != "" {
+			t.Errorf("stdout = %q, want nothing: the command never ran", stdout)
+		}
+		if len(stub.buildCalls) != 0 || len(stub.runCalls) != 0 || len(stub.created) != 0 || len(stub.execNames) != 0 {
+			t.Errorf("nothing may be built or run, builds=%v runs=%d created=%d execs=%v",
+				stub.buildCalls, len(stub.runCalls), len(stub.created), stub.execNames)
+		}
+
+		if reader.read != 0 {
+			t.Errorf("the wizard reader was read (%d bytes), want nothing", reader.read)
+		}
+	})
+
+	t.Run("an interactive run still offers the wizard to the same reader", func(t *testing.T) {
+		resetRunGlobals(t)
+		dir := emptyHomeProjectDir(t)
+
+		stub := newCommandStubForRunTest(dir, &runtime.ContainerState{Exists: false})
+		stub.imageDigests = map[string]string{}
+		rt = stub
+		promptReader = strings.NewReader("y\n1\n")
+
+		stdout, stderr, _ := captureRunStreams(t, func() error {
+			return executeRunArgs(t, dir)
+		})
+
+		if !strings.Contains(stdout, "No glovebox base profile found") {
+			t.Errorf("the interactive offer must still be printed on stdout, got:\n%s\nstderr:\n%s", stdout, stderr)
+		}
+		if !strings.Contains(stdout, "Select your base operating system") {
+			t.Errorf("the interactive wizard must still run, got:\n%s\nstderr:\n%s", stdout, stderr)
+		}
+	})
+}
+
+// envValidatingCommandStub adds the optional runtime.EnvValidator capability the way DockerRuntime
+// and AppleRuntime do, so the run path can be tested against a runtime that reports which --env-file
+// values it cannot deliver. The errors it reports name variables only, like the real runtimes.
+type envValidatingCommandStub struct {
+	*commandStubRuntime
+	validated []map[string]string
+}
+
+func newEnvValidatingCommandStub(dir string, state *runtime.ContainerState) *envValidatingCommandStub {
+	return &envValidatingCommandStub{commandStubRuntime: newCommandStubForRunTest(dir, state)}
+}
+
+func (s *envValidatingCommandStub) ValidateEnvValues(env map[string]string) error {
+	names := make([]string, 0, len(env))
+	for name := range env {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	s.validated = append(s.validated, env)
+	for _, name := range names {
+		value := env[name]
+		switch {
+		case !utf8.ValidString(value):
+			return fmt.Errorf("environment variable %s contains invalid UTF-8 bytes, which cannot be passed via --env-file", name)
+		case strings.ContainsAny(value, "\r\n"):
+			return fmt.Errorf("environment variable %s contains a newline, which cannot be passed via --env-file", name)
+		case len(name)+1+len(value) >= 65536:
+			return fmt.Errorf("environment variable %s exceeds the 64 KiB --env-file line limit", name)
+		}
+	}
+	return nil
+}
+
+// TestRunValidatesEnvValuesBeforeTouchingContainer covers the pre-flight --env-file value check:
+// 'glovebox run --fresh -y -- true' must not delete the project's container, build an image, or run
+// the command when a value it is about to deliver cannot be delivered at all.
+func TestRunValidatesEnvValuesBeforeTouchingContainer(t *testing.T) {
+	const oversizedMarker = "OVERSIZED_SECRET_NOT_PRINTED_42"
+	oversized := oversizedMarker + strings.Repeat("A", 70000) // the 64 KiB --env-file line limit
+	const nonUTF8 = "not-utf8-\xff\xfe-secret"
+
+	writeProjectEnv := func(t *testing.T, dir, content string) {
+		t.Helper()
+		envPath := filepath.Join(dir, ".glovebox", "env")
+		if err := os.MkdirAll(filepath.Dir(envPath), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(envPath, []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	assertRefused := func(t *testing.T, err error, stdout, stderr, wantName string, stub *envValidatingCommandStub) {
+		t.Helper()
+		if err == nil {
+			t.Fatalf("expected the env-file value to be refused\nstdout: %q\nstderr:\n%s", stdout, stderr)
+		}
+		if !strings.Contains(err.Error(), wantName) {
+			t.Errorf("error = %v, want it to name %s", err, wantName)
+		}
+		if strings.Contains(err.Error(), oversizedMarker) || strings.Contains(err.Error(), "\xff") {
+			t.Errorf("error leaked the offending value: %v", err)
+		}
+		if strings.Contains(stdout, oversizedMarker) || strings.Contains(stderr, oversizedMarker) || strings.Contains(stderr, "\xff") {
+			t.Errorf("output leaked the offending value, stdout: %q stderr: %q", stdout, stderr)
+		}
+		if len(stub.removed) != 0 {
+			t.Errorf("RemoveContainer must not have been called, removed=%v", stub.removed)
+		}
+		if len(stub.buildCalls) != 0 || len(stub.runCalls) != 0 || len(stub.created) != 0 || len(stub.execNames) != 0 {
+			t.Errorf("nothing may be built or run, builds=%v runs=%d created=%d execs=%v",
+				stub.buildCalls, len(stub.runCalls), len(stub.created), stub.execNames)
+		}
+		if stdout != "" {
+			t.Errorf("stdout = %q, want nothing while a command owns it", stdout)
+		}
+		if len(stub.validated) != 1 {
+			t.Errorf("expected exactly one pre-flight validation, got %d", len(stub.validated))
+		}
+	}
+
+	t.Run("an oversized env-file value fails before --fresh removes the container", func(t *testing.T) {
+		resetRunGlobals(t)
+		captureExitCode(t)
+		dir := setupProjectDirForRunTest(t)
+		writeProjectEnv(t, dir, "BIG="+oversized+"\n")
+
+		stub := newEnvValidatingCommandStub(dir, &runtime.ContainerState{Exists: true, ImageDigest: "sha256:base"})
+		rt = stub
+
+		stdout, stderr, err := captureRunStreams(t, func() error {
+			return executeRunArgs(t, dir, "--fresh", "-y", "--", "true")
+		})
+		assertRefused(t, err, stdout, stderr, "BIG", stub)
+	})
+
+	t.Run("a non-UTF-8 env-file value fails the same way", func(t *testing.T) {
+		resetRunGlobals(t)
+		captureExitCode(t)
+		dir := setupProjectDirForRunTest(t)
+		writeProjectEnv(t, dir, "BAD_UTF8="+nonUTF8+"\n")
+
+		stub := newEnvValidatingCommandStub(dir, &runtime.ContainerState{Exists: true, ImageDigest: "sha256:base"})
+		rt = stub
+
+		stdout, stderr, err := captureRunStreams(t, func() error {
+			return executeRunArgs(t, dir, "--fresh", "-y", "--", "true")
+		})
+		assertRefused(t, err, stdout, stderr, "BAD_UTF8", stub)
+	})
+
+	t.Run("an oversized -e override fails before anything is created", func(t *testing.T) {
+		resetRunGlobals(t)
+		captureExitCode(t)
+		dir := setupProjectDirForRunTest(t)
+		writeProjectEnv(t, dir, "SMALL=fine\n")
+
+		stub := newEnvValidatingCommandStub(dir, &runtime.ContainerState{Exists: true, ImageDigest: "sha256:base"})
+		rt = stub
+
+		stdout, stderr, err := captureRunStreams(t, func() error {
+			return executeRunArgs(t, dir, "-e", "CLI_BIG="+oversized, "--fresh", "-y", "--", "true")
+		})
+		assertRefused(t, err, stdout, stderr, "CLI_BIG", stub)
+	})
+
+	t.Run("valid values are validated and delivered unchanged", func(t *testing.T) {
+		resetRunGlobals(t)
+		dir := setupProjectDirForRunTest(t)
+		writeProjectEnv(t, dir, "PROJ_KEY=proj-value\n")
+		t.Setenv("MY_API_TOKEN", "host-token-value") // in passthrough_env via setupProjectDirForRunTest
+
+		stub := newEnvValidatingCommandStub(dir, &runtime.ContainerState{Exists: false})
+		rt = stub
+
+		if err := executeRunArgs(t, dir, "-e", "CLI_KEY=cli-value"); err != nil {
+			t.Fatalf("run: %v", err)
+		}
+		if len(stub.runCalls) != 1 {
+			t.Fatalf("expected 1 RunInteractive call, got %d", len(stub.runCalls))
+		}
+		cfg := stub.runCalls[0]
+		wantEnv := map[string]string{"PROJ_KEY": "proj-value", "CLI_KEY": "cli-value"}
+		if !reflect.DeepEqual(cfg.Env, wantEnv) {
+			t.Errorf("RunConfig.Env = %v, want %v", cfg.Env, wantEnv)
+		}
+		if len(stub.validated) != 1 {
+			t.Fatalf("expected exactly one pre-flight validation, got %d", len(stub.validated))
+		}
+		// The up-front check looked at exactly the map the runtime was handed, so the two cannot
+		// disagree about what travels through --env-file.
+		if !reflect.DeepEqual(stub.validated[0], cfg.Env) {
+			t.Errorf("early validation checked %v but the runtime was handed Env %v", stub.validated[0], cfg.Env)
+		}
+		// Host passthrough variables are delivered name-only, so their values are not glovebox's to
+		// validate.
+		for _, name := range cfg.PassthroughEnv {
+			if _, ok := stub.validated[0][name]; ok {
+				t.Errorf("host passthrough %s must not be part of the --env-file payload being validated", name)
+			}
+		}
+		if len(stub.removed) != 0 {
+			t.Errorf("nothing to remove, removed=%v", stub.removed)
+		}
+	})
+
+	t.Run("a runtime that reports no rules is skipped silently", func(t *testing.T) {
+		resetRunGlobals(t)
+		dir := setupProjectDirForRunTest(t)
+		writeProjectEnv(t, dir, "BIG="+oversized+"\n")
+
+		stub := newCommandStubForRunTest(dir, &runtime.ContainerState{Exists: false})
+		rt = stub
+
+		if err := executeRunArgs(t, dir); err != nil {
+			t.Fatalf("a runtime without the EnvValidator capability must be unaffected, got %v", err)
+		}
+		if len(stub.runCalls) != 1 {
+			t.Fatalf("expected 1 RunInteractive call, got %d", len(stub.runCalls))
+		}
+		if got := stub.runCalls[0].Env["BIG"]; got != oversized {
+			t.Errorf("RunConfig.Env[BIG] = %q..., want the value delivered unchanged", got[:min(len(got), 32)])
 		}
 	})
 }
